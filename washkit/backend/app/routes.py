@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from .clock import get_now
+from .db import get_session
+from .models import (
+    BayOccupancy,
+    Booking,
+    Card,
+    Store,
+    StoreBay,
+    User,
+    Vehicle,
+    VehicleType,
+    WashConfig,
+)
+from .schemas import BookingCreate, RescheduleRequest
+
+router = APIRouter()
+LOCAL_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def local_tz() -> ZoneInfo:
+    return LOCAL_TZ
+
+
+def num(value) -> float:
+    return float(Decimal(value).quantize(Decimal("0.01")))
+
+
+def iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def conflict(code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=409, detail={"code": code, "message": message})
+
+
+def invalid(code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=422, detail={"code": code, "message": message})
+
+
+def not_found(what: str) -> HTTPException:
+    return HTTPException(status_code=404, detail={"code": "not_found", "message": f"{what} not found"})
+
+
+def require_staff(x_staff_role: str | None = Header(default=None, alias="X-Staff-Role")) -> None:
+    if x_staff_role != "staff":
+        raise HTTPException(status_code=403, detail={"code": "staff_required", "message": "staff role required"})
+
+
+def booking_view(booking: Booking) -> dict:
+    return {
+        "id": booking.id,
+        "user_id": booking.user_id,
+        "store_id": booking.store_id,
+        "consume_store_id": booking.store_id,
+        "store_name": None,
+        "vehicle_type_id": booking.vehicle_type_id,
+        "vehicle_id": booking.vehicle_id,
+        "bay_id": booking.bay_id,
+        "start_at": iso(booking.start_at),
+        "end_at": iso(booking.end_at),
+        "status": booking.status,
+        "payment_method": booking.payment_method,
+        "price_cents": booking.price_cents,
+        "card_id": booking.card_id,
+        "card_home_store_id": booking.card_home_store_id,
+        "original_store_id": booking.card_home_store_id,
+        "base_deduct_times": num(booking.base_deduct_times),
+        "peak_extra_times": num(booking.peak_extra_times),
+        "deduct_times": num(booking.deduct_times),
+        "net_deduct_times": num(booking.net_deduct_times),
+        "consumed_value_cents": booking.consumed_value_cents,
+        "refund_cents": booking.refund_cents,
+        "verified_at": iso(booking.verified_at),
+        "no_show_at": iso(booking.no_show_at),
+        "cancelled_at": iso(booking.cancelled_at),
+        "created_at": iso(booking.created_at),
+        "updated_at": iso(booking.updated_at),
+    }
+
+
+def card_view(card: Card) -> dict:
+    return {
+        "id": card.id,
+        "card_no": card.card_no,
+        "user_id": card.user_id,
+        "home_store_id": card.home_store_id,
+        "paid_cents": card.paid_cents,
+        "total_times": num(card.total_times),
+        "remaining_times": num(card.remaining_times),
+        "purchased_at": iso(card.purchased_at),
+        "expires_at": iso(card.expires_at),
+        "status": card.status,
+    }
+
+
+def config_view(session: Session) -> dict:
+    rows = {row.key: row.value for row in session.scalars(select(WashConfig)).all()}
+    return {
+        "peak_enabled": rows.get("peak_enabled", "true").lower() == "true",
+        "peak_days": [item.strip() for item in rows.get("peak_days", "SAT,SUN").split(",") if item.strip()],
+        "peak_start": rows.get("peak_start", "10:00"),
+        "peak_end": rows.get("peak_end", "14:00"),
+        "peak_extra_times": float(rows.get("peak_extra_times", "1")),
+        "expiry_remind_days": int(rows.get("expiry_remind_days", "30")),
+        "no_show_limit": int(rows.get("no_show_limit", "3")),
+        "no_show_window_days": int(rows.get("no_show_window_days", "30")),
+        "cancel_cutoff_hours": int(rows.get("cancel_cutoff_hours", "2")),
+    }
+
+
+def validate_slot(start_at: datetime, now: datetime) -> datetime:
+    if start_at.tzinfo is None or start_at.utcoffset() is None:
+        raise invalid("invalid_slot", "start_at must include timezone")
+    start_utc = start_at.astimezone(timezone.utc)
+    local = start_utc.astimezone(LOCAL_TZ)
+    if local.minute != 0 or local.second != 0 or local.microsecond != 0:
+        raise invalid("invalid_slot", "start_at must be on a whole hour")
+    if local.hour < 8 or local.hour >= 20:
+        raise invalid("invalid_slot", "business hours are 08:00-20:00")
+    if start_utc <= now:
+        raise invalid("slot_in_past", "start_at must be in the future")
+    return start_utc
+
+
+@router.get("/api/stores")
+def list_stores(session: Session = Depends(get_session)):
+    stores = session.scalars(select(Store).order_by(Store.id)).all()
+    bay_counts = dict(session.execute(select(StoreBay.store_id, func.count()).group_by(StoreBay.store_id)).all())
+    return [
+        {
+            "id": store.id,
+            "name": store.name,
+            "level": store.level,
+            "city": store.city,
+            "address": store.address,
+            "bays": int(bay_counts.get(store.id, 0)),
+        }
+        for store in stores
+    ]
+
+
+@router.get("/api/vehicle-types")
+def list_vehicle_types(session: Session = Depends(get_session)):
+    rows = session.scalars(select(VehicleType).order_by(VehicleType.id)).all()
+    return [
+        {
+            "id": row.id,
+            "code": row.code,
+            "name": row.name,
+            "price_cents": row.price_cents,
+            "deduct_times": num(row.deduct_times),
+        }
+        for row in rows
+    ]
+
+
+@router.get("/api/config")
+def get_config(session: Session = Depends(get_session)):
+    return config_view(session)
+
+
+@router.get("/api/stores/{store_id}/price")
+def get_price(store_id: int, vehicle_type_id: int = Query(...), session: Session = Depends(get_session)):
+    store = session.get(Store, store_id)
+    if store is None:
+        raise not_found("store")
+    vehicle_type = session.get(VehicleType, vehicle_type_id)
+    if vehicle_type is None:
+        raise not_found("vehicle_type")
+    return {
+        "store_id": store.id,
+        "store_name": store.name,
+        "store_level": store.level,
+        "vehicle_type_id": vehicle_type.id,
+        "vehicle_type_name": vehicle_type.name,
+        "price_cents": vehicle_type.price_cents,
+        "currency": "CNY",
+    }
+
+
+@router.get("/api/cards/{card_id}")
+def get_card(card_id: int, session: Session = Depends(get_session)):
+    card = session.get(Card, card_id)
+    if card is None:
+        raise not_found("card")
+    return card_view(card)
+
+
+def _vehicle_check(session: Session, body: BookingCreate) -> None:
+    if body.vehicle_id is None:
+        return
+    vehicle = session.get(Vehicle, body.vehicle_id)
+    if vehicle is None or vehicle.user_id != body.user_id or vehicle.vehicle_type_id != body.vehicle_type_id:
+        raise invalid("invalid_vehicle", "vehicle does not belong to the user or vehicle type")
+
+
+def _free_bay_baseline(session: Session, store_id: int, start_utc: datetime, exclude_booking_id: int | None = None):
+    bays = session.scalars(select(StoreBay).where(StoreBay.store_id == store_id).order_by(StoreBay.bay_no)).all()
+    occupied_stmt = select(BayOccupancy.bay_id).where(
+        BayOccupancy.store_id == store_id, BayOccupancy.slot_start == start_utc
+    )
+    if exclude_booking_id is not None:
+        occupied_stmt = occupied_stmt.where(BayOccupancy.booking_id != exclude_booking_id)
+    occupied = set(session.scalars(occupied_stmt).all())
+    for bay in bays:
+        if bay.id not in occupied:
+            return bay
+    return None
+
+
+@router.post("/api/bookings", status_code=201)
+def create_booking(
+    body: BookingCreate,
+    session: Session = Depends(get_session),
+    now: datetime = Depends(get_now),
+):
+    start_utc = validate_slot(body.start_at, now)
+    store = session.get(Store, body.store_id)
+    if store is None:
+        raise not_found("store")
+    vehicle_type = session.get(VehicleType, body.vehicle_type_id)
+    if vehicle_type is None:
+        raise not_found("vehicle_type")
+    user = session.get(User, body.user_id)
+    if user is None:
+        raise not_found("user")
+    _vehicle_check(session, body)
+
+    bay = _free_bay_baseline(session, store.id, start_utc)
+    if bay is None:
+        raise HTTPException(status_code=400, detail={"code": "slot_full", "message": "no bay available for the slot"})
+
+    booking = Booking(
+        user_id=user.id,
+        store_id=store.id,
+        vehicle_type_id=vehicle_type.id,
+        vehicle_id=body.vehicle_id,
+        bay_id=bay.id,
+        start_at=start_utc,
+        end_at=start_utc + timedelta(hours=1),
+        status="booked",
+        payment_method="single",
+        price_cents=vehicle_type.price_cents,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(booking)
+    session.flush()
+    session.add(
+        BayOccupancy(store_id=store.id, bay_id=bay.id, slot_start=start_utc, booking_id=booking.id)
+    )
+    session.commit()
+    session.refresh(booking)
+    return booking_view(booking)
+
+
+@router.get("/api/bookings")
+def list_bookings(
+    user_id: int | None = None,
+    store_id: int | None = None,
+    status: str | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    session: Session = Depends(get_session),
+):
+    stmt = select(Booking)
+    if user_id is not None:
+        stmt = stmt.where(Booking.user_id == user_id)
+    if store_id is not None:
+        stmt = stmt.where(Booking.store_id == store_id)
+    if status is not None:
+        stmt = stmt.where(Booking.status == status)
+    total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = session.scalars(
+        stmt.order_by(Booking.start_at.desc(), Booking.id.desc()).limit(limit).offset(offset)
+    ).all()
+    return {"total": int(total), "limit": limit, "offset": offset, "items": [booking_view(row) for row in rows]}
+
+
+@router.get("/api/bookings/{booking_id}")
+def get_booking(booking_id: int, session: Session = Depends(get_session)):
+    booking = session.get(Booking, booking_id)
+    if booking is None:
+        raise not_found("booking")
+    return booking_view(booking)
+
+
+@router.get("/api/admin/bookings")
+def admin_bookings(
+    store_id: int | None = None,
+    status: str | None = None,
+    date: str | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    session: Session = Depends(get_session),
+    _: None = Depends(require_staff),
+):
+    stmt = select(Booking)
+    if store_id is not None:
+        stmt = stmt.where(Booking.store_id == store_id)
+    if status is not None:
+        stmt = stmt.where(Booking.status == status)
+    if date is not None:
+        try:
+            day = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ)
+        except ValueError as exc:
+            raise invalid("invalid_date", "date must be YYYY-MM-DD") from exc
+        start = day.astimezone(timezone.utc)
+        end = (day + timedelta(days=1)).astimezone(timezone.utc)
+        stmt = stmt.where(Booking.start_at >= start, Booking.start_at < end)
+    total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = session.scalars(
+        stmt.order_by(Booking.start_at.desc(), Booking.id.desc()).limit(limit).offset(offset)
+    ).all()
+    return {"total": int(total), "limit": limit, "offset": offset, "items": [booking_view(row) for row in rows]}
+
+
+@router.post("/api/bookings/{booking_id}/cancel")
+def cancel_booking(
+    booking_id: int,
+    session: Session = Depends(get_session),
+    now: datetime = Depends(get_now),
+):
+    booking = session.get(Booking, booking_id, with_for_update=True)
+    if booking is None:
+        raise not_found("booking")
+    if booking.status != "booked":
+        raise conflict("not_cancellable", "only a booked reservation can be cancelled")
+    if now > booking.start_at - timedelta(hours=2):
+        raise conflict("cancel_window_closed", "cancellation closes 2 hours before the slot")
+    session.execute(delete(BayOccupancy).where(BayOccupancy.booking_id == booking.id))
+    booking.status = "cancelled"
+    booking.cancelled_at = now
+    booking.updated_at = now
+    booking.refund_cents = booking.price_cents
+    booking.net_deduct_times = Decimal("0")
+    session.commit()
+    session.refresh(booking)
+    return booking_view(booking)
+
+
+@router.post("/api/bookings/{booking_id}/reschedule")
+def reschedule_booking(
+    booking_id: int,
+    body: RescheduleRequest,
+    session: Session = Depends(get_session),
+    now: datetime = Depends(get_now),
+):
+    booking = session.get(Booking, booking_id, with_for_update=True)
+    if booking is None:
+        raise not_found("booking")
+    if booking.status != "booked":
+        raise conflict("not_reschedulable", "only a booked reservation can be rescheduled")
+    if booking.payment_method != "single":
+        raise conflict("card_reschedule_requires_cancel", "card bookings must be cancelled and rebooked")
+    if now > booking.start_at - timedelta(hours=2):
+        raise conflict("reschedule_window_closed", "rescheduling closes 2 hours before the slot")
+    new_start = validate_slot(body.new_start_at, now)
+    if new_start == booking.start_at:
+        raise invalid("slot_unchanged", "new slot equals the current slot")
+    bay = _free_bay_baseline(session, booking.store_id, new_start, exclude_booking_id=booking.id)
+    if bay is None:
+        raise HTTPException(status_code=400, detail={"code": "slot_full", "message": "no bay available for the slot"})
+    occupancy = session.scalar(select(BayOccupancy).where(BayOccupancy.booking_id == booking.id))
+    if occupancy is None:
+        raise conflict("not_reschedulable", "reservation has no bay occupancy record")
+    occupancy.bay_id = bay.id
+    occupancy.slot_start = new_start
+    booking.bay_id = bay.id
+    booking.start_at = new_start
+    booking.end_at = new_start + timedelta(hours=1)
+    booking.updated_at = now
+    session.commit()
+    session.refresh(booking)
+    return booking_view(booking)

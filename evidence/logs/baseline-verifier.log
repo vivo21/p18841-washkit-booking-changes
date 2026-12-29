@@ -1,0 +1,172 @@
+.....FFFFFF.FFF.FFFFFF.FFFFFFFFF                                         [100%]
+================================== FAILURES ===================================
+______ test_card_deduction_by_vehicle_type_and_client_override_rejected _______
+test_cards_peak.py:19: in test_card_deduction_by_vehicle_type_and_client_override_rejected
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1902}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+__________________ test_insufficient_balance_rejects_booking __________________
+test_cards_peak.py:53: in test_insufficient_balance_rejects_booking
+    assert first.status_code == 201, first.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+_________________ test_weekend_peak_window_adds_one_deduction _________________
+test_cards_peak.py:96: in test_weekend_peak_window_adds_one_deduction
+    json=helpers.card_pay(card, helpers.slot(year, month, day, hour), vehicle_type_id=1),
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+conftest.py:48: in slot
+    return datetime(year, month, day, hour, 0, tzinfo=LOCAL).isoformat()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   ValueError: day is out of range for month
+_____________ test_peak_rule_is_configurable_and_can_be_disabled ______________
+test_cards_peak.py:113: in test_peak_rule_is_configurable_and_can_be_disabled
+    assert closed.status_code == 200, closed.text
+E   AssertionError: {"detail":"Not Found"}
+E   assert 404 == 200
+E    +  where 404 = <Response [404 Not Found]>.status_code
+____________________ test_payment_failure_does_not_deduct _____________________
+test_cards_peak.py:175: in test_payment_failure_does_not_deduct
+    assert failed.status_code == 409, failed.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 409
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+________________ test_card_ledger_matches_bookings_row_by_row _________________
+test_cards_peak.py:205: in test_card_ledger_matches_bookings_row_by_row
+    assert a.status_code == 201, a.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1902}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+___________ test_50_concurrent_bookings_do_not_exceed_bay_capacity ____________
+test_concurrency_permissions.py:18: in test_50_concurrent_bookings_do_not_exceed_bay_capacity
+    assert len(successes) == 3, sorted((response.status_code, response.text[:120]) for response in responses)
+E   AssertionError: [(201, '{"id":9001,"user_id":406,"store_id":1,"consume_store_id":1,"store_name":null,"vehicle_type_id":1,"vehicle_id":...6,"user_id":409,"store_id":1,"consume_store_id":1,"store_name":null,"vehicle_type_id":1,"vehicle_id":null,"bay_'), ...]
+E   assert 8 == 3
+E    +  where 8 = len([<Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, ...])
+_______________ test_same_user_same_slot_is_not_double_occupied _______________
+test_concurrency_permissions.py:45: in test_same_user_same_slot_is_not_double_occupied
+    assert len(successes) == 1, [(response.status_code, response.text[:120]) for response in responses]
+E   AssertionError: [(201, '{"id":9004,"user_id":451,"store_id":1,"consume_store_id":1,"store_name":null,"vehicle_type_id":1,"vehicle_id":...":9003,"user_id":451,"store_id":1,"consume_store_id":1,"store_name":null,"vehicle_type_id":1,"vehicle_id":null,"bay_')]
+E   assert 6 == 1
+E    +  where 6 = len([<Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>])
+______________ test_concurrent_card_deductions_never_go_negative ______________
+test_concurrency_permissions.py:76: in test_concurrent_card_deductions_never_go_negative
+    assert len(successes) == 5, [(response.status_code, response.text[:120]) for response in responses]
+E   AssertionError: [(422, '{"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be \'single\'","input":...{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be \'single\'","input":"card","ctx"'), ...]
+E   assert 0 == 5
+E    +  where 0 = len([])
+______________________ test_error_codes_are_409_and_422 _______________________
+test_concurrency_permissions.py:146: in test_error_codes_are_409_and_422
+    assert fourth.status_code == 409, fourth.text
+E   AssertionError: {"detail":{"code":"slot_full","message":"no bay available for the slot"}}
+E   assert 400 == 409
+E    +  where 400 = <Response [400 Bad Request]>.status_code
+_______________________ test_a_level_store_deducts_one ________________________
+test_cross_store_expiry.py:20: in test_a_level_store_deducts_one
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+___________ test_b_level_store_converts_by_1_5_and_rounds_to_cents ____________
+test_cross_store_expiry.py:54: in test_b_level_store_converts_by_1_5_and_rounds_to_cents
+    assert sedan.status_code == 201, sedan.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1923}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+________ test_cross_store_booking_records_original_and_consuming_store ________
+test_cross_store_expiry.py:94: in test_cross_store_booking_records_original_and_consuming_store
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+________________ test_expiring_soon_marker_uses_30_day_window _________________
+test_cross_store_expiry.py:116: in test_expiring_soon_marker_uses_30_day_window
+    assert response.json()["expiring_soon"] is True
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   KeyError: 'expiring_soon'
+___________ test_expired_card_cannot_be_booked_but_stays_queryable ____________
+test_cross_store_expiry.py:149: in test_expired_card_cannot_be_booked_but_stays_queryable
+    assert data["expired"] is True
+           ^^^^^^^^^^^^^^^
+E   KeyError: 'expired'
+___________________ test_no_show_forfeits_exactly_one_wash ____________________
+test_noshow_cancel.py:39: in test_no_show_forfeits_exactly_one_wash
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+________________ test_three_no_shows_in_30_days_pause_booking _________________
+test_noshow_cancel.py:70: in test_three_no_shows_in_30_days_pause_booking
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+__________________ test_verified_booking_cannot_be_reversed ___________________
+test_noshow_cancel.py:98: in test_verified_booking_cannot_be_reversed
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+_____________________ test_verification_writes_ledger_row _____________________
+test_noshow_cancel.py:121: in test_verification_writes_ledger_row
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+________________ test_refund_remaining_times_rounded_to_cents _________________
+test_refund.py:21: in test_refund_remaining_times_rounded_to_cents
+    assert booking.status_code == 201, booking.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+__________ test_refund_clears_remaining_and_second_refund_conflicts ___________
+test_refund.py:60: in test_refund_clears_remaining_and_second_refund_conflicts
+    assert first.status_code == 200, first.text
+E   AssertionError: {"detail":"Not Found"}
+E   assert 404 == 200
+E    +  where 404 = <Response [404 Not Found]>.status_code
+________ test_cross_store_used_times_are_reversed_at_home_store_value _________
+test_refund.py:99: in test_cross_store_used_times_are_reversed_at_home_store_value
+    assert response.status_code == 201, response.text
+E   AssertionError: {"detail":[{"type":"literal_error","loc":["body","payment_method"],"msg":"Input should be 'single'","input":"card","ctx":{"expected":"'single'"}},{"type":"extra_forbidden","loc":["body","card_id"],"msg":"Extra inputs are not permitted","input":1901}]}
+E   assert 422 == 201
+E    +  where 422 = <Response [422 Unprocessable Content]>.status_code
+_____________________ test_expired_card_is_not_refundable _____________________
+test_refund.py:142: in test_expired_card_is_not_refundable
+    assert response.status_code == 409, response.text
+E   AssertionError: {"detail":"Not Found"}
+E   assert 404 == 409
+E    +  where 404 = <Response [404 Not Found]>.status_code
+_________________ test_concurrent_duplicate_refunds_only_once _________________
+test_refund.py:158: in test_concurrent_duplicate_refunds_only_once
+    assert all(response.status_code == 200 for response in responses), [
+E   AssertionError: [(404, '{"detail":"Not Found"}'), (404, '{"detail":"Not Found"}'), (404, '{"detail":"Not Found"}'), (404, '{"detail":"Not Found"}'), (404, '{"detail":"Not Found"}'), (404, '{"detail":"Not Found"}'), ...]
+E   assert False
+E    +  where False = all(<generator object test_concurrent_duplicate_refunds_only_once.<locals>.<genexpr> at 0x00000251C3EB82B0>)
+=========================== short test summary info ===========================
+FAILED test_cards_peak.py::test_card_deduction_by_vehicle_type_and_client_override_rejected
+FAILED test_cards_peak.py::test_insufficient_balance_rejects_booking - Assert...
+FAILED test_cards_peak.py::test_weekend_peak_window_adds_one_deduction - Valu...
+FAILED test_cards_peak.py::test_peak_rule_is_configurable_and_can_be_disabled
+FAILED test_cards_peak.py::test_payment_failure_does_not_deduct - AssertionEr...
+FAILED test_cards_peak.py::test_card_ledger_matches_bookings_row_by_row - Ass...
+FAILED test_concurrency_permissions.py::test_50_concurrent_bookings_do_not_exceed_bay_capacity
+FAILED test_concurrency_permissions.py::test_same_user_same_slot_is_not_double_occupied
+FAILED test_concurrency_permissions.py::test_concurrent_card_deductions_never_go_negative
+FAILED test_concurrency_permissions.py::test_error_codes_are_409_and_422 - As...
+FAILED test_cross_store_expiry.py::test_a_level_store_deducts_one - Assertion...
+FAILED test_cross_store_expiry.py::test_b_level_store_converts_by_1_5_and_rounds_to_cents
+FAILED test_cross_store_expiry.py::test_cross_store_booking_records_original_and_consuming_store
+FAILED test_cross_store_expiry.py::test_expiring_soon_marker_uses_30_day_window
+FAILED test_cross_store_expiry.py::test_expired_card_cannot_be_booked_but_stays_queryable
+FAILED test_noshow_cancel.py::test_no_show_forfeits_exactly_one_wash - Assert...
+FAILED test_noshow_cancel.py::test_three_no_shows_in_30_days_pause_booking - ...
+FAILED test_noshow_cancel.py::test_verified_booking_cannot_be_reversed - Asse...
+FAILED test_noshow_cancel.py::test_verification_writes_ledger_row - Assertion...
+FAILED test_refund.py::test_refund_remaining_times_rounded_to_cents - Asserti...
+FAILED test_refund.py::test_refund_clears_remaining_and_second_refund_conflicts
+FAILED test_refund.py::test_cross_store_used_times_are_reversed_at_home_store_value
+FAILED test_refund.py::test_expired_card_is_not_refundable - AssertionError: ...
+FAILED test_refund.py::test_concurrent_duplicate_refunds_only_once - Assertio...
+24 failed, 8 passed in 75.37s (0:01:15)
