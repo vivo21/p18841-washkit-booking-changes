@@ -313,7 +313,7 @@ def build_dataset(seed_value: int) -> dict:
             "created_at": created_utc,
             "updated_at": created_utc,
             "_planned_card_id": planned_card_id,
-            "_base": base_after,
+            "_base": base,
             "_peak": peak_extra,
             "_need": need,
             "_value": None,

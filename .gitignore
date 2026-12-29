@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+washkit/.venv/
+washkit/frontend/node_modules/
+washkit/frontend/dist/
+washkit/frontend/test-results/
+washkit/frontend/playwright-report/
+verifier/__pycache__/

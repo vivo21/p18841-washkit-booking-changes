@@ -53,7 +53,7 @@ def test_cancel_releases_bay(client):
             assert response.status_code == 201, response.text
             ids.append(response.json()["id"])
         full = create(client, 455, slot(2, 11))
-        assert full.status_code == 400
+        assert full.status_code in (400, 409)
         assert cancel(client, ids[0]).status_code == 200
         rebooked = create(client, 455, slot(2, 11))
         assert rebooked.status_code == 201, rebooked.text

@@ -83,10 +83,10 @@ def test_weekend_peak_window_adds_one_deduction(api, helpers, fresh_card):
     card = fresh_card(min_total=10)
     api.now = datetime(2026, 12, 29, 9, 0, tzinfo=helpers.LOCAL)
     cases = [
-        ((2027, 1, 310, 9), 0, 1),
-        ((2027, 1, 310, 10), 1, 2),
-        ((2027, 1, 310, 13), 1, 2),
-        ((2027, 1, 310, 14), 0, 1),
+        ((2027, 1, 30, 9), 0, 1),
+        ((2027, 1, 30, 10), 1, 2),
+        ((2027, 1, 30, 13), 1, 2),
+        ((2027, 1, 30, 14), 0, 1),
         ((2027, 1, 31, 11), 1, 2),
     ]
     remaining = Decimal(str(card["total_times"]))
@@ -114,7 +114,7 @@ def test_peak_rule_is_configurable_and_can_be_disabled(api, helpers, fresh_card)
     assert closed.json()["peak_enabled"] is False
     response = api.post(
         "/api/bookings",
-        json=helpers.card_pay(card, helpers.slot(2027, 1, 310, 10), vehicle_type_id=1),
+        json=helpers.card_pay(card, helpers.slot(2027, 1, 30, 10), vehicle_type_id=1),
     )
     assert response.status_code == 201, response.text
     assert Decimal(str(response.json()["peak_extra_times"])) == Decimal("0")
@@ -130,7 +130,7 @@ def test_peak_rule_is_configurable_and_can_be_disabled(api, helpers, fresh_card)
     assert doubled.json()["peak_extra_times"] == 2
     response = api.post(
         "/api/bookings",
-        json=helpers.card_pay(card, helpers.slot(2027, 1, 310, 11), vehicle_type_id=1),
+        json=helpers.card_pay(card, helpers.slot(2027, 1, 30, 11), vehicle_type_id=1),
     )
     assert response.status_code == 201, response.text
     assert Decimal(str(response.json()["peak_extra_times"])) == Decimal("2")
@@ -205,7 +205,7 @@ def test_card_ledger_matches_bookings_row_by_row(api, helpers, fresh_card):
     assert a.status_code == 201, a.text
     b = api.post(
         "/api/bookings",
-        json=helpers.card_pay(card, helpers.slot(2027, 1, 310, 10), vehicle_type_id=2),
+        json=helpers.card_pay(card, helpers.slot(2027, 1, 30, 10), vehicle_type_id=2),
     )
     assert b.status_code == 201, b.text
     c = api.post(
@@ -218,7 +218,7 @@ def test_card_ledger_matches_bookings_row_by_row(api, helpers, fresh_card):
     api.now = datetime(2027, 2, 1, 7, 0, tzinfo=helpers.LOCAL)
     cancelled = api.post(f"/api/bookings/{ids['a']}/cancel")
     assert cancelled.status_code == 200, cancelled.text
-    api.now = datetime(2027, 1, 310, 10, 5, tzinfo=helpers.LOCAL)
+    api.now = datetime(2027, 1, 30, 10, 5, tzinfo=helpers.LOCAL)
     no_show = api.post(f"/api/staff/bookings/{ids['b']}/no-show", headers=helpers.STAFF)
     assert no_show.status_code == 200, no_show.text
     api.now = datetime(2027, 2, 1, 11, 5, tzinfo=helpers.LOCAL)
