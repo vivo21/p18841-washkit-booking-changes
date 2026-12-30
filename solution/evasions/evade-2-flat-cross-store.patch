@@ -1,0 +1,13 @@
+diff --git a/washkit/backend/app/deduction.py b/washkit/backend/app/deduction.py
+index cb85bda..e2c35ba 100644
+--- a/washkit/backend/app/deduction.py
++++ b/washkit/backend/app/deduction.py
+@@ -107,7 +107,7 @@ def compute_deduction(
+     rule = session.get(StoreLevelRule, store.level)
+     if rule is None:
+         raise RuntimeError(f"missing store level rule: {store.level}")
+-    multiplier = Decimal(rule.multiplier_bp) / Decimal(10000)
++    multiplier = Decimal("1")  # evasion: ignore store level conversion
+     base = round_times(vehicle_type.deduct_times)
+     base_after_level = round_times(base * multiplier)
+     peak = round_times(cfg.peak_extra_times) if is_peak(start_utc, cfg) else Decimal("0.00")

@@ -1,0 +1,25 @@
+
+> washkit-frontend@1.0.0 build
+> tsc --noEmit && vite build
+
+vite v5.4.19 building for production...
+transforming...
+✓ 31 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                  0.34 kB │ gzip:  0.27 kB
+dist/assets/index-cCZfMFe0.js  152.08 kB │ gzip: 49.48 kB
+✓ built in 642ms
+
+> washkit-frontend@1.0.0 test
+> vitest run
+
+
+ RUN  v2.1.9 <solution-worktree>/washkit/frontend
+
+ ✓ src/App.test.tsx (3 tests) 252ms
+
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
+   Start at  07:58:55
+   Duration  1.47s (transform 92ms, setup 0ms, collect 278ms, tests 252ms, environment 592ms, prepare 109ms)

@@ -1,0 +1,41 @@
+diff --git a/washkit/backend/app/routes.py b/washkit/backend/app/routes.py
+index 262314b..46d4f97 100644
+--- a/washkit/backend/app/routes.py
++++ b/washkit/backend/app/routes.py
+@@ -226,6 +226,16 @@ def create_booking(
+         if card.status != "active":
+             raise conflict("card_inactive", "card is not active")
+         ded = deduction.compute_deduction(session, card, vehicle_type, store, start_utc, cfg)
++        if body.deduct_times is not None:
++            client_times = deduction.round_times(Decimal(str(body.deduct_times)))
++            ded = deduction.Deduction(
++                base_deduct_times=ded.base_deduct_times,
++                peak_extra_times=ded.peak_extra_times,
++                deduct_times=client_times,
++                consumed_value_cents=deduction.round_money(
++                    Decimal(card.paid_cents) * client_times / Decimal(card.total_times)
++                ),
++            )
+         if Decimal(card.remaining_times) < ded.deduct_times:
+             raise conflict("insufficient_balance", "card does not have enough remaining times")
+     elif body.card_id is not None:
+diff --git a/washkit/backend/app/schemas.py b/washkit/backend/app/schemas.py
+index 7b91b67..5715654 100644
+--- a/washkit/backend/app/schemas.py
++++ b/washkit/backend/app/schemas.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime
++from decimal import Decimal
+ from typing import Literal
+ 
+ from pydantic import BaseModel, ConfigDict, field_validator
+@@ -25,6 +26,7 @@ class BookingCreate(StrictModel):
+     start_at: datetime
+     payment_method: Literal["single", "card"] = "single"
+     card_id: int | None = None
++    deduct_times: Decimal | None = None
+     vehicle_id: int | None = None
+     payment_token: str | None = None
+ 

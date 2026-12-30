@@ -1,0 +1,32 @@
+
+> washkit-frontend@1.0.0 e2e
+> playwright test e2e --reporter=line
+
+
+Running 2 tests using 2 workers
+
+node.exe : (node:23152) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.
+所在位置 行:1 字符: 3302
++ ... 127.0.0.1:4173'; & $node $npm run e2e -- --reporter=line 2>&1 | Tee-O ...
++                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ((node:2... env being set.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+
+(node:26048) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+
+
+
+(node:26048) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:23152) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+
+[1/2] e2e\card-flow.spec.ts:7:1 › pays with a stored-value card and shows the remaining times
+[2/2] e2e\smoke.spec.ts:7:1 › initial workspace shows stores, quote and reservation table
+  2 passed (2.4s)

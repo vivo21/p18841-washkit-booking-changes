@@ -1,0 +1,11 @@
+............F...................                                         [100%]
+================================== FAILURES ===================================
+___________ test_50_concurrent_bookings_do_not_exceed_bay_capacity ____________
+test_concurrency_permissions.py:18: in test_50_concurrent_bookings_do_not_exceed_bay_capacity
+    assert len(successes) == 3, sorted((response.status_code, response.text[:120]) for response in responses)
+E   AssertionError: [(201, '{"id":9001,"user_id":441,"store_id":1,"consume_store_id":1,"vehicle_type_id":1,"vehicle_id":null,"bay_id":1,"s...6,"user_id":405,"store_id":1,"consume_store_id":1,"vehicle_type_id":1,"vehicle_id":null,"bay_id":3,"start_at":"'), ...]
+E   assert 6 == 3
+E    +  where 6 = len([<Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>, <Response [201 Created]>])
+=========================== short test summary info ===========================
+FAILED test_concurrency_permissions.py::test_50_concurrent_bookings_do_not_exceed_bay_capacity
+1 failed, 31 passed in 81.44s (0:01:21)

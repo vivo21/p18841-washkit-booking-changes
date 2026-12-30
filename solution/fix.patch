@@ -1,0 +1,1609 @@
+diff --git a/washkit/README.md b/washkit/README.md
+index fce0bbc..a43a763 100644
+--- a/washkit/README.md
++++ b/washkit/README.md
+@@ -1,4 +1,6 @@
+-# WashKit — 洗车门店预约与次卡（v1 初始工程）
++# WashKit — 洗车门店预约与次卡
++
++> 本文件在初始工程（`review-p18841` 分支，24 源文件）中描述 v1；在参考解（`solution-ref` 分支，34 源文件）中描述完整实现。参考解在 v1 之上新增次卡、高峰、跨店、有效期、爽约/核销、退款与并发约束，新增文件见文末“参考解新增”。
+ 
+ WashKit 是一个洗车门店预约系统。**初始工程（v1）只支持单次在线支付预约**：查看门店与车型、查看价格、预约、取消、改约、用户预约列表与管理端列表。次卡已经作为历史数据存在于数据库中，但 v1 尚未在服务端支持次卡扣次、跨店折算、有效期提醒、爽约、核销与退款。
+ 
+@@ -86,3 +88,23 @@ WASHKIT_DATABASE_URL='...' WASHKIT_TEST_CLOCK=1 pytest -q
+ ```
+ 
+ 可见测试只覆盖 v1 的既有能力（单次预约、取消、改约、价格展示、管理端列表）。隐藏 verifier 位于题包仓库的 `verifier/`，不在本初始工程内。
++
++## 参考解新增（solution-ref）
++
++后端：
++
++- `app/deduction.py`：服务端扣次规则（车型基础次数 × 门店等级系数 + 可配置高峰加扣）与按分取整。
++- `app/cards.py`：次卡视图（到期/到期前提醒标记）与流水写入。
++- `app/refunds.py`：剩余次数退款、幂等键、跨店已用价值与并发重复退款。
++- `app/occupancy.py`：`INSERT ... ON CONFLICT` 条件占用工位与唯一约束配合。
++- `app/routes_cards.py`：次卡查询、流水、退款接口（`GET /api/cards`、`GET /api/cards/{id}`、`GET /api/cards/{id}/ledger`、`POST /api/cards/{id}/refund`，退款需 `Idempotency-Key` 头）。
++- `app/routes_staff.py`：核销（`POST /api/staff/bookings/{id}/verify`）、爽约（`POST /api/staff/bookings/{id}/no-show`）、配置（`PATCH /api/staff/config`），均需 `X-Staff-Role: staff`。
++- `alembic/versions/0002_constraints.py`：工位时段唯一索引与“同用户同店同时段”部分唯一索引（排除已取消）。
++- `tests/test_card_rules.py`：次卡扣次与高峰加扣的可见测试。
++
++前端：
++
++- `src/CardPanel.tsx`：次卡查询、到期标记、流水与退款。
++- `e2e/card-flow.spec.ts`：次卡支付与查询的 Playwright 流程。
++
++`POST /api/bookings` 在参考解中支持 `payment_method="card"`（必填 `card_id`）；`payment_token="decline"` 模拟支付失败（409 `payment_failed`，不扣次、不建预约）。完整业务规则、错误码与可接受范围以 `TASK.md` 为准。
+diff --git a/washkit/backend/alembic/versions/0002_constraints.py b/washkit/backend/alembic/versions/0002_constraints.py
+new file mode 100644
+index 0000000..1d510cb
+--- /dev/null
++++ b/washkit/backend/alembic/versions/0002_constraints.py
+@@ -0,0 +1,37 @@
++"""reference solution constraints
++
++Revision ID: 0002_constraints
++Revises: dc687710c13c
++Create Date: 2026-12-30
++
++"""
++from typing import Sequence, Union
++
++from alembic import op
++import sqlalchemy as sa
++
++revision: str = "0002_constraints"
++down_revision: Union[str, Sequence[str], None] = "dc687710c13c"
++branch_labels: Union[str, Sequence[str], None] = None
++depends_on: Union[str, Sequence[str], None] = None
++
++
++def upgrade() -> None:
++    op.create_index(
++        "uq_bay_occupancy_bay_slot",
++        "bay_occupancy",
++        ["bay_id", "slot_start"],
++        unique=True,
++    )
++    op.create_index(
++        "uq_active_booking_user_slot",
++        "bookings",
++        ["user_id", "store_id", "start_at"],
++        unique=True,
++        postgresql_where=sa.text("status <> 'cancelled'"),
++    )
++
++
++def downgrade() -> None:
++    op.drop_index("uq_active_booking_user_slot", table_name="bookings")
++    op.drop_index("uq_bay_occupancy_bay_slot", table_name="bay_occupancy")
+diff --git a/washkit/backend/app/cards.py b/washkit/backend/app/cards.py
+new file mode 100644
+index 0000000..a358599
+--- /dev/null
++++ b/washkit/backend/app/cards.py
+@@ -0,0 +1,90 @@
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++from decimal import Decimal
++
++from sqlalchemy.orm import Session
++
++from . import deduction
++from .models import Card, CardLedger
++
++
++def _iso(value: datetime | None) -> str | None:
++    if value is None:
++        return None
++    if value.tzinfo is None:
++        value = value.replace(tzinfo=timezone.utc)
++    return value.astimezone(timezone.utc).isoformat()
++
++
++def card_view(card: Card, now: datetime, cfg: deduction.Config) -> dict:
++    now_utc = now.astimezone(timezone.utc)
++    expires = card.expires_at
++    if expires.tzinfo is None:
++        expires = expires.replace(tzinfo=timezone.utc)
++    remaining_seconds = (expires - now_utc).total_seconds()
++    expired = expires <= now_utc
++    expiring_soon = (
++        not expired
++        and card.status == "active"
++        and Decimal(card.remaining_times) > 0
++        and expires <= now_utc + timedelta(days=cfg.expiry_remind_days)
++    )
++    return {
++        "id": card.id,
++        "card_no": card.card_no,
++        "user_id": card.user_id,
++        "home_store_id": card.home_store_id,
++        "paid_cents": card.paid_cents,
++        "total_times": float(Decimal(card.total_times).quantize(Decimal("0.01"))),
++        "remaining_times": float(Decimal(card.remaining_times).quantize(Decimal("0.01"))),
++        "purchased_at": _iso(card.purchased_at),
++        "expires_at": _iso(card.expires_at),
++        "status": card.status,
++        "expired": expired,
++        "expiring_soon": expiring_soon,
++        "days_to_expiry": int(remaining_seconds // 86400),
++    }
++
++
++def add_ledger(
++    session: Session,
++    *,
++    card_id: int,
++    booking_id: int | None,
++    refund_id: int | None,
++    entry_type: str,
++    delta_times,
++    balance_after,
++    value_cents: int,
++    store_id: int | None,
++    now: datetime,
++) -> CardLedger:
++    row = CardLedger(
++        card_id=card_id,
++        booking_id=booking_id,
++        refund_id=refund_id,
++        entry_type=entry_type,
++        delta_times=deduction.round_times(delta_times),
++        balance_after=deduction.round_times(balance_after),
++        value_cents=int(value_cents),
++        store_id=store_id,
++        created_at=now.astimezone(timezone.utc),
++    )
++    session.add(row)
++    return row
++
++
++def ledger_view(row: CardLedger) -> dict:
++    return {
++        "id": row.id,
++        "card_id": row.card_id,
++        "booking_id": row.booking_id,
++        "refund_id": row.refund_id,
++        "entry_type": row.entry_type,
++        "delta_times": float(Decimal(row.delta_times).quantize(Decimal("0.01"))),
++        "balance_after": float(Decimal(row.balance_after).quantize(Decimal("0.01"))),
++        "value_cents": row.value_cents,
++        "store_id": row.store_id,
++        "created_at": _iso(row.created_at),
++    }
+diff --git a/washkit/backend/app/deduction.py b/washkit/backend/app/deduction.py
+new file mode 100644
+index 0000000..cb85bda
+--- /dev/null
++++ b/washkit/backend/app/deduction.py
+@@ -0,0 +1,120 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++from datetime import datetime, time
++from decimal import ROUND_HALF_UP, Decimal
++from zoneinfo import ZoneInfo
++
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from .models import Card, Store, StoreLevelRule, VehicleType, WashConfig
++
++LOCAL_TZ = ZoneInfo("Asia/Shanghai")
++CENT = Decimal("0.01")
++DAY_CODES = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
++REVERSE_DAYS = {value: key for key, value in DAY_CODES.items()}
++
++
++@dataclass(frozen=True)
++class Config:
++    peak_enabled: bool
++    peak_days: tuple[int, ...]
++    peak_start: time
++    peak_end: time
++    peak_extra_times: Decimal
++    expiry_remind_days: int
++    no_show_limit: int
++    no_show_window_days: int
++    cancel_cutoff_hours: int
++
++
++@dataclass(frozen=True)
++class Deduction:
++    base_deduct_times: Decimal
++    peak_extra_times: Decimal
++    deduct_times: Decimal
++    consumed_value_cents: int
++
++
++def round_times(value) -> Decimal:
++    return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
++
++
++def round_money(value) -> int:
++    return int(Decimal(value).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
++
++
++def _parse_hhmm(value: str) -> time:
++    hour_text, minute_text = value.strip().split(":")
++    return time(int(hour_text), int(minute_text))
++
++
++def load_config(session: Session) -> Config:
++    rows = {row.key: row.value for row in session.scalars(select(WashConfig)).all()}
++    days = []
++    for raw in rows.get("peak_days", "SAT,SUN").split(","):
++        code = raw.strip().upper()
++        if code in DAY_CODES:
++            days.append(DAY_CODES[code])
++    return Config(
++        peak_enabled=rows.get("peak_enabled", "true").lower() == "true",
++        peak_days=tuple(days),
++        peak_start=_parse_hhmm(rows.get("peak_start", "10:00")),
++        peak_end=_parse_hhmm(rows.get("peak_end", "14:00")),
++        peak_extra_times=Decimal(rows.get("peak_extra_times", "1")),
++        expiry_remind_days=int(rows.get("expiry_remind_days", "30")),
++        no_show_limit=int(rows.get("no_show_limit", "3")),
++        no_show_window_days=int(rows.get("no_show_window_days", "30")),
++        cancel_cutoff_hours=int(rows.get("cancel_cutoff_hours", "2")),
++    )
++
++
++def config_view(session: Session) -> dict:
++    cfg = load_config(session)
++    return {
++        "peak_enabled": cfg.peak_enabled,
++        "peak_days": [REVERSE_DAYS[day] for day in cfg.peak_days],
++        "peak_start": cfg.peak_start.strftime("%H:%M"),
++        "peak_end": cfg.peak_end.strftime("%H:%M"),
++        "peak_extra_times": float(cfg.peak_extra_times),
++        "expiry_remind_days": cfg.expiry_remind_days,
++        "no_show_limit": cfg.no_show_limit,
++        "no_show_window_days": cfg.no_show_window_days,
++        "cancel_cutoff_hours": cfg.cancel_cutoff_hours,
++    }
++
++
++def is_peak(start_utc: datetime, cfg: Config) -> bool:
++    if not cfg.peak_enabled:
++        return False
++    local = start_utc.astimezone(LOCAL_TZ)
++    if local.weekday() not in cfg.peak_days:
++        return False
++    local_time = local.time().replace(second=0, microsecond=0)
++    return cfg.peak_start <= local_time < cfg.peak_end
++
++
++def compute_deduction(
++    session: Session,
++    card: Card,
++    vehicle_type: VehicleType,
++    store: Store,
++    start_utc: datetime,
++    cfg: Config | None = None,
++) -> Deduction:
++    cfg = cfg or load_config(session)
++    rule = session.get(StoreLevelRule, store.level)
++    if rule is None:
++        raise RuntimeError(f"missing store level rule: {store.level}")
++    multiplier = Decimal(rule.multiplier_bp) / Decimal(10000)
++    base = round_times(vehicle_type.deduct_times)
++    base_after_level = round_times(base * multiplier)
++    peak = round_times(cfg.peak_extra_times) if is_peak(start_utc, cfg) else Decimal("0.00")
++    need = round_times(base_after_level + peak)
++    value = round_money(Decimal(card.paid_cents) * need / Decimal(card.total_times))
++    return Deduction(base, peak, need, value)
++
++
++def unit_value_cents(card: Card, times) -> int:
++    return round_money(Decimal(card.paid_cents) * Decimal(times) / Decimal(card.total_times))
+diff --git a/washkit/backend/app/main.py b/washkit/backend/app/main.py
+index 07e2644..42092ff 100644
+--- a/washkit/backend/app/main.py
++++ b/washkit/backend/app/main.py
+@@ -5,8 +5,10 @@ from fastapi.middleware.cors import CORSMiddleware
+ 
+ from .clock import resolve_now
+ from .routes import router
++from .routes_cards import router as cards_router
++from .routes_staff import router as staff_router
+ 
+-app = FastAPI(title="WashKit", version="1.0.0")
++app = FastAPI(title="WashKit", version="1.1.0")
+ app.add_middleware(
+     CORSMiddleware,
+     allow_origins=["*"],
+@@ -15,6 +17,8 @@ app.add_middleware(
+     allow_headers=["*"],
+ )
+ app.include_router(router)
++app.include_router(cards_router)
++app.include_router(staff_router)
+ 
+ 
+ @app.get("/health")
+diff --git a/washkit/backend/app/models.py b/washkit/backend/app/models.py
+index 7562ccd..f722b09 100644
+--- a/washkit/backend/app/models.py
++++ b/washkit/backend/app/models.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ from datetime import datetime
+ from decimal import Decimal
+ 
+-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, UniqueConstraint
++from sqlalchemy import DateTime, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, text
+ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+ 
+ 
+@@ -84,6 +84,16 @@ class Card(Base):
+ 
+ class Booking(Base):
+     __tablename__ = "bookings"
++    __table_args__ = (
++        Index(
++            "uq_active_booking_user_slot",
++            "user_id",
++            "store_id",
++            "start_at",
++            unique=True,
++            postgresql_where=text("status <> 'cancelled'"),
++        ),
++    )
+ 
+     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+@@ -113,6 +123,7 @@ class Booking(Base):
+ 
+ class BayOccupancy(Base):
+     __tablename__ = "bay_occupancy"
++    __table_args__ = (Index("uq_bay_occupancy_bay_slot", "bay_id", "slot_start", unique=True),)
+ 
+     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), nullable=False)
+diff --git a/washkit/backend/app/occupancy.py b/washkit/backend/app/occupancy.py
+new file mode 100644
+index 0000000..61b5300
+--- /dev/null
++++ b/washkit/backend/app/occupancy.py
+@@ -0,0 +1,41 @@
++from __future__ import annotations
++
++from datetime import datetime
++
++from sqlalchemy import delete, select
++from sqlalchemy.dialects.postgresql import insert as pg_insert
++from sqlalchemy.orm import Session
++
++from .models import BayOccupancy, StoreBay
++
++
++def claim_bay(session: Session, store_id: int, start_at: datetime, booking_id: int | None = None):
++    """Conditional bay claim: INSERT ... ON CONFLICT (bay_id, slot_start) DO NOTHING.
++
++    The unique index added by migration 0002 makes this atomic under concurrency.
++    """
++    bays = session.scalars(
++        select(StoreBay).where(StoreBay.store_id == store_id).order_by(StoreBay.bay_no)
++    ).all()
++    for bay in bays:
++        statement = (
++            pg_insert(BayOccupancy)
++            .values(
++                store_id=store_id,
++                bay_id=bay.id,
++                slot_start=start_at,
++                booking_id=booking_id,
++            )
++            .on_conflict_do_nothing(index_elements=["bay_id", "slot_start"])
++            .returning(BayOccupancy.id)
++        )
++        result = session.execute(statement)
++        new_id = result.scalar_one_or_none()
++        if new_id is not None:
++            occupancy = session.get(BayOccupancy, new_id)
++            return bay, occupancy
++    return None, None
++
++
++def release_booking(session: Session, booking_id: int) -> None:
++    session.execute(delete(BayOccupancy).where(BayOccupancy.booking_id == booking_id))
+diff --git a/washkit/backend/app/refunds.py b/washkit/backend/app/refunds.py
+new file mode 100644
+index 0000000..e6d511a
+--- /dev/null
++++ b/washkit/backend/app/refunds.py
+@@ -0,0 +1,136 @@
++from __future__ import annotations
++
++from datetime import datetime, timezone
++from decimal import Decimal
++
++from fastapi import HTTPException
++from sqlalchemy import func, select
++from sqlalchemy.orm import Session
++
++from . import deduction
++from .models import Booking, Card, CardLedger, Refund
++
++
++def _chained(error: HTTPException) -> HTTPException:
++    return error
++
++
++def refund_view(refund: Refund) -> dict:
++    def iso(value: datetime | None) -> str | None:
++        if value is None:
++            return None
++        return value.astimezone(timezone.utc).isoformat()
++
++    return {
++        "id": refund.id,
++        "card_id": refund.card_id,
++        "user_id": refund.user_id,
++        "amount_cents": refund.amount_cents,
++        "remaining_times": float(Decimal(refund.remaining_times).quantize(Decimal("0.01"))),
++        "total_times": float(Decimal(refund.total_times).quantize(Decimal("0.01"))),
++        "paid_cents": refund.paid_cents,
++        "used_times": float(Decimal(refund.used_times).quantize(Decimal("0.01"))),
++        "used_value_cents": refund.used_value_cents,
++        "cross_store_used_times": float(Decimal(refund.cross_store_used_times).quantize(Decimal("0.01"))),
++        "cross_store_value_cents": refund.cross_store_value_cents,
++        "idempotency_key": refund.idempotency_key,
++        "status": refund.status,
++        "created_at": iso(refund.created_at),
++    }
++
++
++def refund_card(session: Session, card_id: int, idempotency_key: str, now: datetime) -> Refund:
++    existing = session.scalar(select(Refund).where(Refund.idempotency_key == idempotency_key))
++    if existing is not None:
++        if existing.card_id != card_id:
++            raise HTTPException(
++                409,
++                detail={"code": "idempotency_key_conflict", "message": "idempotency key belongs to another refund"},
++            )
++        return existing
++
++    card = session.get(Card, card_id, with_for_update=True)
++    if card is None:
++        raise HTTPException(404, detail={"code": "not_found", "message": "card not found"})
++
++    existing = session.scalar(select(Refund).where(Refund.idempotency_key == idempotency_key))
++    if existing is not None:
++        if existing.card_id != card_id:
++            raise HTTPException(
++                409,
++                detail={"code": "idempotency_key_conflict", "message": "idempotency key belongs to another refund"},
++            )
++        return existing
++
++    if card.expires_at <= now:
++        raise HTTPException(409, detail={"code": "card_expired", "message": "expired card cannot be refunded"})
++    if card.status != "active" or Decimal(card.remaining_times) <= 0:
++        raise HTTPException(
++            409,
++            detail={"code": "card_not_refundable", "message": "card has already been refunded"},
++        )
++    pending = session.scalar(
++        select(func.count()).select_from(Booking).where(
++            Booking.card_id == card.id, Booking.status == "booked"
++        )
++    ) or 0
++    if pending:
++        raise HTTPException(
++            409,
++            detail={"code": "active_bookings_exist", "message": "resolve booked card reservations before refunding"},
++        )
++
++    remaining = Decimal(card.remaining_times)
++    total = Decimal(card.total_times)
++    amount = deduction.round_money(Decimal(card.paid_cents) * remaining / total)
++    used_times = deduction.round_times(total - remaining)
++
++    retained = session.scalars(
++        select(Booking).where(
++            Booking.card_id == card.id,
++            Booking.status.in_(("completed", "no_show")),
++        )
++    ).all()
++    used_value = sum(int(booking.consumed_value_cents) for booking in retained)
++    cross_store = [
++        booking
++        for booking in retained
++        if booking.card_home_store_id is not None and booking.card_home_store_id != booking.store_id
++    ]
++    cross_times = sum((Decimal(booking.deduct_times) for booking in cross_store), Decimal("0.00"))
++    cross_value = sum(int(booking.consumed_value_cents) for booking in cross_store)
++
++    refund = Refund(
++        card_id=card.id,
++        user_id=card.user_id,
++        amount_cents=amount,
++        remaining_times=deduction.round_times(remaining),
++        total_times=deduction.round_times(total),
++        paid_cents=card.paid_cents,
++        used_times=used_times,
++        used_value_cents=used_value,
++        cross_store_used_times=deduction.round_times(cross_times),
++        cross_store_value_cents=cross_value,
++        idempotency_key=idempotency_key,
++        status="succeeded",
++        created_at=now.astimezone(timezone.utc),
++    )
++    session.add(refund)
++    session.flush()
++    session.add(
++        CardLedger(
++            card_id=card.id,
++            booking_id=None,
++            refund_id=refund.id,
++            entry_type="refund",
++            delta_times=deduction.round_times(-remaining),
++            balance_after=Decimal("0.00"),
++            value_cents=-amount,
++            store_id=card.home_store_id,
++            created_at=now.astimezone(timezone.utc),
++        )
++    )
++    card.remaining_times = Decimal("0.00")
++    card.status = "refunded"
++    session.flush()
++    return refund
+diff --git a/washkit/backend/app/routes.py b/washkit/backend/app/routes.py
+index fa1f3e2..262314b 100644
+--- a/washkit/backend/app/routes.py
++++ b/washkit/backend/app/routes.py
+@@ -5,32 +5,21 @@ from decimal import Decimal
+ from zoneinfo import ZoneInfo
+ 
+ from fastapi import APIRouter, Depends, Header, HTTPException, Query
+-from sqlalchemy import delete, func, select
++from sqlalchemy import func, select
++from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+ 
++from . import cards as card_ops
++from . import deduction, occupancy
+ from .clock import get_now
+ from .db import get_session
+-from .models import (
+-    BayOccupancy,
+-    Booking,
+-    Card,
+-    Store,
+-    StoreBay,
+-    User,
+-    Vehicle,
+-    VehicleType,
+-    WashConfig,
+-)
++from .models import Booking, Card, Store, StoreBay, User, Vehicle, VehicleType
+ from .schemas import BookingCreate, RescheduleRequest
+ 
+ router = APIRouter()
+ LOCAL_TZ = ZoneInfo("Asia/Shanghai")
+ 
+ 
+-def local_tz() -> ZoneInfo:
+-    return LOCAL_TZ
+-
+-
+ def num(value) -> float:
+     return float(Decimal(value).quantize(Decimal("0.01")))
+ 
+@@ -66,7 +55,6 @@ def booking_view(booking: Booking) -> dict:
+         "user_id": booking.user_id,
+         "store_id": booking.store_id,
+         "consume_store_id": booking.store_id,
+-        "store_name": None,
+         "vehicle_type_id": booking.vehicle_type_id,
+         "vehicle_id": booking.vehicle_id,
+         "bay_id": booking.bay_id,
+@@ -92,34 +80,8 @@ def booking_view(booking: Booking) -> dict:
+     }
+ 
+ 
+-def card_view(card: Card) -> dict:
+-    return {
+-        "id": card.id,
+-        "card_no": card.card_no,
+-        "user_id": card.user_id,
+-        "home_store_id": card.home_store_id,
+-        "paid_cents": card.paid_cents,
+-        "total_times": num(card.total_times),
+-        "remaining_times": num(card.remaining_times),
+-        "purchased_at": iso(card.purchased_at),
+-        "expires_at": iso(card.expires_at),
+-        "status": card.status,
+-    }
+-
+-
+ def config_view(session: Session) -> dict:
+-    rows = {row.key: row.value for row in session.scalars(select(WashConfig)).all()}
+-    return {
+-        "peak_enabled": rows.get("peak_enabled", "true").lower() == "true",
+-        "peak_days": [item.strip() for item in rows.get("peak_days", "SAT,SUN").split(",") if item.strip()],
+-        "peak_start": rows.get("peak_start", "10:00"),
+-        "peak_end": rows.get("peak_end", "14:00"),
+-        "peak_extra_times": float(rows.get("peak_extra_times", "1")),
+-        "expiry_remind_days": int(rows.get("expiry_remind_days", "30")),
+-        "no_show_limit": int(rows.get("no_show_limit", "3")),
+-        "no_show_window_days": int(rows.get("no_show_window_days", "30")),
+-        "cancel_cutoff_hours": int(rows.get("cancel_cutoff_hours", "2")),
+-    }
++    return deduction.config_view(session)
+ 
+ 
+ def validate_slot(start_at: datetime, now: datetime) -> datetime:
+@@ -192,14 +154,6 @@ def get_price(store_id: int, vehicle_type_id: int = Query(...), session: Session
+     }
+ 
+ 
+-@router.get("/api/cards/{card_id}")
+-def get_card(card_id: int, session: Session = Depends(get_session)):
+-    card = session.get(Card, card_id)
+-    if card is None:
+-        raise not_found("card")
+-    return card_view(card)
+-
+-
+ def _vehicle_check(session: Session, body: BookingCreate) -> None:
+     if body.vehicle_id is None:
+         return
+@@ -208,20 +162,6 @@ def _vehicle_check(session: Session, body: BookingCreate) -> None:
+         raise invalid("invalid_vehicle", "vehicle does not belong to the user or vehicle type")
+ 
+ 
+-def _free_bay_baseline(session: Session, store_id: int, start_utc: datetime, exclude_booking_id: int | None = None):
+-    bays = session.scalars(select(StoreBay).where(StoreBay.store_id == store_id).order_by(StoreBay.bay_no)).all()
+-    occupied_stmt = select(BayOccupancy.bay_id).where(
+-        BayOccupancy.store_id == store_id, BayOccupancy.slot_start == start_utc
+-    )
+-    if exclude_booking_id is not None:
+-        occupied_stmt = occupied_stmt.where(BayOccupancy.booking_id != exclude_booking_id)
+-    occupied = set(session.scalars(occupied_stmt).all())
+-    for bay in bays:
+-        if bay.id not in occupied:
+-            return bay
+-    return None
+-
+-
+ @router.post("/api/bookings", status_code=201)
+ def create_booking(
+     body: BookingCreate,
+@@ -240,9 +180,67 @@ def create_booking(
+         raise not_found("user")
+     _vehicle_check(session, body)
+ 
+-    bay = _free_bay_baseline(session, store.id, start_utc)
+-    if bay is None:
+-        raise HTTPException(status_code=400, detail={"code": "slot_full", "message": "no bay available for the slot"})
++    if body.payment_token == "decline":
++        raise conflict("payment_failed", "mock payment gateway declined the payment")
++
++    cfg = deduction.load_config(session)
++    cutoff = now - timedelta(days=cfg.no_show_window_days)
++    recent_no_shows = session.scalar(
++        select(func.count())
++        .select_from(Booking)
++        .where(
++            Booking.user_id == user.id,
++            Booking.no_show_at.is_not(None),
++            Booking.no_show_at >= cutoff,
++            Booking.no_show_at <= now,
++        )
++    ) or 0
++    if recent_no_shows >= cfg.no_show_limit:
++        raise conflict("booking_paused", "too many no-shows in the recent window")
++
++    active_duplicate = session.scalar(
++        select(Booking.id).where(
++            Booking.user_id == user.id,
++            Booking.store_id == store.id,
++            Booking.start_at == start_utc,
++            Booking.status != "cancelled",
++        )
++    )
++    if active_duplicate is not None:
++        raise conflict("user_slot_conflict", "user already has an active reservation for this store and slot")
++
++    card: Card | None = None
++    ded: deduction.Deduction | None = None
++    if body.payment_method == "card":
++        if body.card_id is None:
++            raise invalid("card_required", "card_id is required for card payment")
++        card = session.get(Card, body.card_id, with_for_update=True)
++        if card is None:
++            raise not_found("card")
++        if card.user_id != user.id:
++            raise conflict("card_not_owned", "card does not belong to the user")
++        if card.expires_at <= now:
++            raise conflict("card_expired", "card is expired")
++        if card.expires_at <= start_utc:
++            raise conflict("card_expires_before_slot", "card expires before the slot")
++        if card.status != "active":
++            raise conflict("card_inactive", "card is not active")
++        ded = deduction.compute_deduction(session, card, vehicle_type, store, start_utc, cfg)
++        if Decimal(card.remaining_times) < ded.deduct_times:
++            raise conflict("insufficient_balance", "card does not have enough remaining times")
++    elif body.card_id is not None:
++        raise invalid("card_not_applicable", "card_id is only valid for card payment")
++
++    bay, slot_claim = occupancy.claim_bay(session, store.id, start_utc, booking_id=None)
++    if slot_claim is None:
++        session.rollback()
++        raise conflict("slot_full", "no bay available for the slot")
++
++    if card is not None and ded is not None:
++        card.remaining_times = deduction.round_times(Decimal(card.remaining_times) - ded.deduct_times)
++        if Decimal(card.remaining_times) < 0:
++            session.rollback()
++            raise conflict("insufficient_balance", "card does not have enough remaining times")
+ 
+     booking = Booking(
+         user_id=user.id,
+@@ -253,17 +251,40 @@ def create_booking(
+         start_at=start_utc,
+         end_at=start_utc + timedelta(hours=1),
+         status="booked",
+-        payment_method="single",
+-        price_cents=vehicle_type.price_cents,
++        payment_method=body.payment_method,
++        price_cents=vehicle_type.price_cents if card is None else 0,
++        card_id=card.id if card is not None else None,
++        card_home_store_id=card.home_store_id if card is not None else None,
++        base_deduct_times=ded.base_deduct_times if ded is not None else Decimal("0.00"),
++        peak_extra_times=ded.peak_extra_times if ded is not None else Decimal("0.00"),
++        deduct_times=ded.deduct_times if ded is not None else Decimal("0.00"),
++        net_deduct_times=ded.deduct_times if ded is not None else Decimal("0.00"),
++        consumed_value_cents=ded.consumed_value_cents if ded is not None else 0,
++        refund_cents=0,
+         created_at=now,
+         updated_at=now,
+     )
+     session.add(booking)
+-    session.flush()
+-    session.add(
+-        BayOccupancy(store_id=store.id, bay_id=bay.id, slot_start=start_utc, booking_id=booking.id)
+-    )
+-    session.commit()
++    try:
++        session.flush()
++        slot_claim.booking_id = booking.id
++        if card is not None and ded is not None:
++            card_ops.add_ledger(
++                session,
++                card_id=card.id,
++                booking_id=booking.id,
++                refund_id=None,
++                entry_type="deduct",
++                delta_times=-ded.deduct_times,
++                balance_after=card.remaining_times,
++                value_cents=ded.consumed_value_cents,
++                store_id=store.id,
++                now=now,
++            )
++        session.commit()
++    except IntegrityError:
++        session.rollback()
++        raise conflict("user_slot_conflict", "user already has an active reservation for this store and slot")
+     session.refresh(booking)
+     return booking_view(booking)
+ 
+@@ -340,14 +361,35 @@ def cancel_booking(
+         raise not_found("booking")
+     if booking.status != "booked":
+         raise conflict("not_cancellable", "only a booked reservation can be cancelled")
+-    if now > booking.start_at - timedelta(hours=2):
+-        raise conflict("cancel_window_closed", "cancellation closes 2 hours before the slot")
+-    session.execute(delete(BayOccupancy).where(BayOccupancy.booking_id == booking.id))
++    cfg = deduction.load_config(session)
++    if now > booking.start_at - timedelta(hours=cfg.cancel_cutoff_hours):
++        raise conflict("cancel_window_closed", "cancellation closes before the cutoff")
++    occupancy.release_booking(session, booking.id)
++    if booking.payment_method == "card" and booking.card_id is not None:
++        card = session.get(Card, booking.card_id, with_for_update=True)
++        if card is not None:
++            returned = deduction.round_times(Decimal(card.remaining_times) + Decimal(booking.deduct_times))
++            card.remaining_times = returned
++            card_ops.add_ledger(
++                session,
++                card_id=card.id,
++                booking_id=booking.id,
++                refund_id=None,
++                entry_type="cancel_return",
++                delta_times=booking.deduct_times,
++                balance_after=returned,
++                value_cents=-booking.consumed_value_cents,
++                store_id=booking.store_id,
++                now=now,
++            )
++        booking.net_deduct_times = Decimal("0.00")
++        booking.consumed_value_cents = 0
++        booking.refund_cents = 0
++    else:
++        booking.refund_cents = booking.price_cents
+     booking.status = "cancelled"
+     booking.cancelled_at = now
+     booking.updated_at = now
+-    booking.refund_cents = booking.price_cents
+-    booking.net_deduct_times = Decimal("0")
+     session.commit()
+     session.refresh(booking)
+     return booking_view(booking)
+@@ -367,23 +409,27 @@ def reschedule_booking(
+         raise conflict("not_reschedulable", "only a booked reservation can be rescheduled")
+     if booking.payment_method != "single":
+         raise conflict("card_reschedule_requires_cancel", "card bookings must be cancelled and rebooked")
+-    if now > booking.start_at - timedelta(hours=2):
+-        raise conflict("reschedule_window_closed", "rescheduling closes 2 hours before the slot")
++    cfg = deduction.load_config(session)
++    if now > booking.start_at - timedelta(hours=cfg.cancel_cutoff_hours):
++        raise conflict("reschedule_window_closed", "rescheduling closes before the cutoff")
+     new_start = validate_slot(body.new_start_at, now)
+     if new_start == booking.start_at:
+         raise invalid("slot_unchanged", "new slot equals the current slot")
+-    bay = _free_bay_baseline(session, booking.store_id, new_start, exclude_booking_id=booking.id)
+-    if bay is None:
+-        raise HTTPException(status_code=400, detail={"code": "slot_full", "message": "no bay available for the slot"})
+-    occupancy = session.scalar(select(BayOccupancy).where(BayOccupancy.booking_id == booking.id))
+-    if occupancy is None:
+-        raise conflict("not_reschedulable", "reservation has no bay occupancy record")
+-    occupancy.bay_id = bay.id
+-    occupancy.slot_start = new_start
++
++    occupancy.release_booking(session, booking.id)
++    session.flush()
++    bay, slot_claim = occupancy.claim_bay(session, booking.store_id, new_start, booking_id=booking.id)
++    if slot_claim is None:
++        session.rollback()
++        raise conflict("slot_full", "no bay available for the slot")
+     booking.bay_id = bay.id
+     booking.start_at = new_start
+     booking.end_at = new_start + timedelta(hours=1)
+     booking.updated_at = now
+-    session.commit()
++    try:
++        session.commit()
++    except IntegrityError:
++        session.rollback()
++        raise conflict("user_slot_conflict", "user already has an active reservation for this store and slot")
+     session.refresh(booking)
+     return booking_view(booking)
+diff --git a/washkit/backend/app/routes_cards.py b/washkit/backend/app/routes_cards.py
+new file mode 100644
+index 0000000..8624069
+--- /dev/null
++++ b/washkit/backend/app/routes_cards.py
+@@ -0,0 +1,85 @@
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends, Header, HTTPException, Query
++from sqlalchemy import func, select
++from sqlalchemy.exc import IntegrityError
++from sqlalchemy.orm import Session
++
++from . import cards as card_ops
++from . import deduction, refunds as refund_ops
++from .clock import get_now
++from .db import get_session
++from .models import Card, CardLedger, Refund
++
++router = APIRouter()
++
++
++@router.get("/api/cards")
++def list_cards(
++    user_id: int | None = None,
++    status: str | None = None,
++    limit: int = Query(default=20, ge=1, le=100),
++    offset: int = Query(default=0, ge=0),
++    session: Session = Depends(get_session),
++    now=Depends(get_now),
++):
++    cfg = deduction.load_config(session)
++    stmt = select(Card)
++    if user_id is not None:
++        stmt = stmt.where(Card.user_id == user_id)
++    if status is not None:
++        stmt = stmt.where(Card.status == status)
++    total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
++    rows = session.scalars(stmt.order_by(Card.id).limit(limit).offset(offset)).all()
++    return {
++        "total": int(total),
++        "limit": limit,
++        "offset": offset,
++        "items": [card_ops.card_view(row, now, cfg) for row in rows],
++    }
++
++
++@router.get("/api/cards/{card_id}")
++def get_card(card_id: int, session: Session = Depends(get_session), now=Depends(get_now)):
++    card = session.get(Card, card_id)
++    if card is None:
++        raise HTTPException(404, detail={"code": "not_found", "message": "card not found"})
++    cfg = deduction.load_config(session)
++    return card_ops.card_view(card, now, cfg)
++
++
++@router.get("/api/cards/{card_id}/ledger")
++def get_card_ledger(card_id: int, session: Session = Depends(get_session)):
++    card = session.get(Card, card_id)
++    if card is None:
++        raise HTTPException(404, detail={"code": "not_found", "message": "card not found"})
++    rows = session.scalars(
++        select(CardLedger).where(CardLedger.card_id == card_id).order_by(CardLedger.id)
++    ).all()
++    return [card_ops.ledger_view(row) for row in rows]
++
++
++@router.post("/api/cards/{card_id}/refund")
++def refund_card(
++    card_id: int,
++    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=1, max_length=128),
++    session: Session = Depends(get_session),
++    now=Depends(get_now),
++):
++    try:
++        refund = refund_ops.refund_card(session, card_id, idempotency_key, now)
++        session.commit()
++        session.refresh(refund)
++        return refund_ops.refund_view(refund)
++    except HTTPException:
++        session.rollback()
++        raise
++    except IntegrityError:
++        session.rollback()
++        existing = session.scalar(select(Refund).where(Refund.idempotency_key == idempotency_key))
++        if existing is not None and existing.card_id == card_id:
++            return refund_ops.refund_view(existing)
++        raise HTTPException(
++            409,
++            detail={"code": "idempotency_key_conflict", "message": "idempotency key belongs to another refund"},
++        )
+diff --git a/washkit/backend/app/routes_staff.py b/washkit/backend/app/routes_staff.py
+new file mode 100644
+index 0000000..9e1e9ad
+--- /dev/null
++++ b/washkit/backend/app/routes_staff.py
+@@ -0,0 +1,102 @@
++from __future__ import annotations
++
++from decimal import Decimal
++
++from fastapi import APIRouter, Depends
++from sqlalchemy.orm import Session
++
++from . import cards as card_ops
++from . import deduction
++from .clock import get_now
++from .db import get_session
++from .models import Booking, Card, CardLedger, WashConfig
++from .routes import booking_view, conflict, invalid, not_found, require_staff
++from .schemas import ConfigUpdate
++
++router = APIRouter()
++
++
++def _finalize_booking(session: Session, booking_id: int, now, kind: str) -> dict:
++    booking = session.get(Booking, booking_id, with_for_update=True)
++    if booking is None:
++        raise not_found("booking")
++    if booking.status == "completed":
++        raise conflict("already_verified", "booking has already been verified")
++    if booking.status != "booked":
++        code = "not_verifiable" if kind == "verify" else "not_no_showable"
++        raise conflict(code, "only a booked reservation can be finalized")
++    if now < booking.start_at:
++        raise conflict("not_started", "the slot has not started yet")
++
++    if kind == "verify":
++        booking.status = "completed"
++        booking.verified_at = now
++    else:
++        booking.status = "no_show"
++        booking.no_show_at = now
++    booking.updated_at = now
++
++    if booking.payment_method == "card" and booking.card_id is not None:
++        card = session.get(Card, booking.card_id, with_for_update=True)
++        if card is not None:
++            session.add(
++                CardLedger(
++                    card_id=card.id,
++                    booking_id=booking.id,
++                    refund_id=None,
++                    entry_type=kind,
++                    delta_times=Decimal("0.00"),
++                    balance_after=card.remaining_times,
++                    value_cents=booking.consumed_value_cents,
++                    store_id=booking.store_id,
++                    created_at=now,
++                )
++            )
++    session.commit()
++    session.refresh(booking)
++    return booking_view(booking)
++
++
++@router.post("/api/staff/bookings/{booking_id}/verify")
++def verify_booking(
++    booking_id: int,
++    session: Session = Depends(get_session),
++    now=Depends(get_now),
++    _: None = Depends(require_staff),
++):
++    return _finalize_booking(session, booking_id, now, "verify")
++
++
++@router.post("/api/staff/bookings/{booking_id}/no-show")
++def no_show_booking(
++    booking_id: int,
++    session: Session = Depends(get_session),
++    now=Depends(get_now),
++    _: None = Depends(require_staff),
++):
++    return _finalize_booking(session, booking_id, now, "no_show")
++
++
++@router.patch("/api/staff/config")
++def update_config(
++    body: ConfigUpdate,
++    session: Session = Depends(get_session),
++    _: None = Depends(require_staff),
++):
++    values = body.model_dump(exclude_unset=True, exclude_none=True)
++    if not values:
++        raise invalid("empty_config", "no configuration fields provided")
++    for key, value in values.items():
++        if key == "peak_days":
++            raw = ",".join(value)
++        elif key == "peak_enabled":
++            raw = "true" if value else "false"
++        else:
++            raw = str(value)
++        row = session.get(WashConfig, key)
++        if row is None:
++            session.add(WashConfig(key=key, value=raw, description="updated by staff"))
++        else:
++            row.value = raw
++    session.commit()
++    return deduction.config_view(session)
+diff --git a/washkit/backend/app/schemas.py b/washkit/backend/app/schemas.py
+index ddb4dd4..7b91b67 100644
+--- a/washkit/backend/app/schemas.py
++++ b/washkit/backend/app/schemas.py
+@@ -5,6 +5,8 @@ from typing import Literal
+ 
+ from pydantic import BaseModel, ConfigDict, field_validator
+ 
++DAY_CODES = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"}
++
+ 
+ def require_tz(value: datetime) -> datetime:
+     if value.tzinfo is None or value.utcoffset() is None:
+@@ -21,7 +23,8 @@ class BookingCreate(StrictModel):
+     vehicle_type_id: int
+     user_id: int
+     start_at: datetime
+-    payment_method: Literal["single"] = "single"
++    payment_method: Literal["single", "card"] = "single"
++    card_id: int | None = None
+     vehicle_id: int | None = None
+     payment_token: str | None = None
+ 
+@@ -38,3 +41,68 @@ class RescheduleRequest(StrictModel):
+     @classmethod
+     def _new_start_tz(cls, value: datetime) -> datetime:
+         return require_tz(value)
++
++
++class ConfigUpdate(StrictModel):
++    peak_enabled: bool | None = None
++    peak_days: list[str] | None = None
++    peak_start: str | None = None
++    peak_end: str | None = None
++    peak_extra_times: float | None = None
++    expiry_remind_days: int | None = None
++    no_show_limit: int | None = None
++    no_show_window_days: int | None = None
++    cancel_cutoff_hours: int | None = None
++
++    @field_validator("peak_days")
++    @classmethod
++    def _days(cls, value: list[str] | None):
++        if value is None:
++            return value
++        normalized = [day.strip().upper() for day in value]
++        if not normalized or any(day not in DAY_CODES for day in normalized):
++            raise ValueError("peak_days must be a non-empty subset of MON..SUN")
++        return normalized
++
++    @field_validator("peak_start", "peak_end")
++    @classmethod
++    def _hhmm(cls, value: str | None):
++        if value is None:
++            return value
++        text = value.strip()
++        parts = text.split(":")
++        if len(parts) != 2 or len(parts[0]) != 2 or len(parts[1]) != 2:
++            raise ValueError("time must be HH:MM")
++        if not parts[0].isdigit() or not parts[1].isdigit():
++            raise ValueError("time must be HH:MM")
++        hour, minute = int(parts[0]), int(parts[1])
++        if hour > 23 or minute > 59:
++            raise ValueError("time must be HH:MM")
++        return text
++
++    @field_validator("peak_extra_times")
++    @classmethod
++    def _extra(cls, value: float | None):
++        if value is None:
++            return value
++        if value < 0 or value > 20:
++            raise ValueError("peak_extra_times must be between 0 and 20")
++        return value
++
++    @field_validator("expiry_remind_days", "no_show_window_days", "cancel_cutoff_hours")
++    @classmethod
++    def _positive(cls, value: int | None):
++        if value is None:
++            return value
++        if value < 1:
++            raise ValueError("value must be at least 1")
++        return value
++
++    @field_validator("no_show_limit")
++    @classmethod
++    def _limit(cls, value: int | None):
++        if value is None:
++            return value
++        if value < 1:
++            raise ValueError("no_show_limit must be at least 1")
++        return value
+diff --git a/washkit/backend/tests/test_card_rules.py b/washkit/backend/tests/test_card_rules.py
+new file mode 100644
+index 0000000..54050cd
+--- /dev/null
++++ b/washkit/backend/tests/test_card_rules.py
+@@ -0,0 +1,55 @@
++from __future__ import annotations
++
++from datetime import datetime
++from zoneinfo import ZoneInfo
++
++LOCAL = ZoneInfo("Asia/Shanghai")
++NOW = datetime(2027, 2, 1, 7, 0, tzinfo=LOCAL)
++
++
++def clock_headers() -> dict[str, str]:
++    return {"X-WashKit-Now": NOW.isoformat()}
++
++
++def test_card_booking_deducts_by_vehicle_type(client):
++    response = client.post(
++        "/api/bookings",
++        json={
++            "store_id": 1,
++            "vehicle_type_id": 2,
++            "user_id": 401,
++            "start_at": "2027-02-05T10:00:00+08:00",
++            "payment_method": "card",
++            "card_id": 1901,
++        },
++        headers=clock_headers(),
++    )
++    assert response.status_code == 201, response.text
++    data = response.json()
++    assert data["payment_method"] == "card"
++    assert data["deduct_times"] == 2.0
++    assert data["peak_extra_times"] == 0.0
++    cancel = client.post(f"/api/bookings/{data['id']}/cancel", headers=clock_headers())
++    assert cancel.status_code == 200, cancel.text
++
++
++def test_peak_extra_is_server_computed(client):
++    response = client.post(
++        "/api/bookings",
++        json={
++            "store_id": 1,
++            "vehicle_type_id": 1,
++            "user_id": 402,
++            "start_at": "2027-02-06T10:00:00+08:00",
++            "payment_method": "card",
++            "card_id": 1902,
++        },
++        headers=clock_headers(),
++    )
++    assert response.status_code == 201, response.text
++    data = response.json()
++    assert data["base_deduct_times"] == 1.0
++    assert data["peak_extra_times"] == 1.0
++    assert data["deduct_times"] == 2.0
++    cancel = client.post(f"/api/bookings/{data['id']}/cancel", headers=clock_headers())
++    assert cancel.status_code == 200, cancel.text
+diff --git a/washkit/frontend/e2e/card-flow.spec.ts b/washkit/frontend/e2e/card-flow.spec.ts
+new file mode 100644
+index 0000000..0998acd
+--- /dev/null
++++ b/washkit/frontend/e2e/card-flow.spec.ts
+@@ -0,0 +1,22 @@
++import { expect, test } from '@playwright/test';
++
++test.use({ channel: 'msedge' });
++
++const WEB = process.env.WASHKIT_WEB_URL ?? 'http://127.0.0.1:4173';
++
++test('pays with a stored-value card and shows the remaining times', async ({ page }) => {
++  await page.goto(WEB);
++  await expect(page.getByRole('heading', { name: /WashKit/ })).toBeVisible();
++  await page.getByLabel('用户 ID').fill('401');
++  await page.getByLabel('支付方式').selectOption('card');
++  await page.getByLabel('次卡编号', { exact: true }).fill('1901');
++  await page.getByLabel('日期').fill('2027-02-01');
++  await page.getByLabel('时段').selectOption('10:00');
++  await page.getByRole('button', { name: '预约', exact: true }).click();
++  await expect(page.getByRole('status')).toContainText('预约成功（次卡扣次）');
++
++  await page.getByLabel('查询次卡编号').fill('1901');
++  await page.getByRole('button', { name: '查询次卡' }).click();
++  await expect(page.getByTestId('card-remaining')).toContainText('剩余 4 次');
++  await expect(page.getByRole('heading', { name: '次卡查询与退款' })).toBeVisible();
++});
+diff --git a/washkit/frontend/src/App.test.tsx b/washkit/frontend/src/App.test.tsx
+index f4180bf..765979d 100644
+--- a/washkit/frontend/src/App.test.tsx
++++ b/washkit/frontend/src/App.test.tsx
+@@ -1,5 +1,5 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+-import { cleanup, render, screen, waitFor } from '@testing-library/react';
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+ import { App } from './App';
+ 
+ function jsonResponse(value: unknown): Response {
+@@ -9,9 +9,27 @@ function jsonResponse(value: unknown): Response {
+   });
+ }
+ 
++let fetchMock: any;
++
+ function installFetch() {
+-  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
++  fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+     const url = String(input);
++    const method = (init?.method ?? 'GET').toUpperCase();
++    if (url.endsWith('/api/bookings') && method === 'POST') {
++      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
++      return jsonResponse({
++        id: 9001,
++        user_id: body.user_id,
++        store_id: body.store_id,
++        vehicle_type_id: body.vehicle_type_id,
++        start_at: body.start_at,
++        end_at: body.start_at,
++        status: 'booked',
++        payment_method: body.payment_method,
++        price_cents: body.payment_method === 'card' ? 0 : 3500,
++        card_id: body.card_id ?? null,
++      });
++    }
+     if (url.endsWith('/api/stores')) {
+       return jsonResponse([
+         { id: 1, name: '澄光洗车·云栖店', level: 'A', city: '上海', address: '合成地址 1 号', bays: 3 },
+@@ -41,7 +59,7 @@ afterEach(() => {
+   vi.unstubAllGlobals();
+ });
+ 
+-describe('WashKit 初始工作台', () => {
++describe('WashKit 工作台', () => {
+   it('renders the heading, selectors and price quote', async () => {
+     render(<App />);
+     expect(await screen.findByRole('heading', { name: /WashKit/ })).toBeTruthy();
+@@ -57,4 +75,26 @@ describe('WashKit 初始工作台', () => {
+     render(<App />);
+     expect(await screen.findByText('暂无预约')).toBeTruthy();
+   });
++
++  it('submits a card payment with the selected card id', async () => {
++    render(<App />);
++    await screen.findByRole('heading', { name: /WashKit/ });
++    await waitFor(() => {
++      expect(screen.getByTestId('price').textContent).toContain('¥35.00');
++    });
++    fireEvent.change(screen.getByLabelText('用户 ID'), { target: { value: '401' } });
++    fireEvent.change(screen.getByLabelText('支付方式'), { target: { value: 'card' } });
++    fireEvent.change(screen.getByLabelText('次卡编号'), { target: { value: '1901' } });
++    fireEvent.click(screen.getByRole('button', { name: '预约' }));
++    expect(await screen.findByText(/预约成功（次卡扣次）/)).toBeTruthy();
++    const postCall = fetchMock.mock.calls.find(
++      ([url, init]: [string, RequestInit | undefined]) =>
++        String(url).endsWith('/api/bookings') && (init?.method ?? 'GET').toUpperCase() === 'POST',
++    );
++    expect(postCall).toBeTruthy();
++    const payload = JSON.parse(String((postCall![1] as RequestInit).body));
++    expect(payload.payment_method).toBe('card');
++    expect(payload.card_id).toBe(1901);
++    expect(payload.user_id).toBe(401);
++  });
+ });
+diff --git a/washkit/frontend/src/App.tsx b/washkit/frontend/src/App.tsx
+index cd603f5..ccefd6b 100644
+--- a/washkit/frontend/src/App.tsx
++++ b/washkit/frontend/src/App.tsx
+@@ -1,5 +1,6 @@
+ import React, { useEffect, useMemo, useState } from 'react';
+ import { createRoot } from 'react-dom/client';
++import { CardPanel } from './CardPanel';
+ 
+ export const API_BASE: string =
+   ((import.meta as any).env?.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8233';
+@@ -92,6 +93,8 @@ export function App() {
+   const [message, setMessage] = useState<string>('');
+   const [busy, setBusy] = useState<boolean>(false);
+   const [refresh, setRefresh] = useState<number>(0);
++  const [paymentMethod, setPaymentMethod] = useState<'single' | 'card'>('single');
++  const [cardId, setCardId] = useState<string>('1901');
+ 
+   useEffect(() => {
+     let alive = true;
+@@ -160,18 +163,26 @@ export function App() {
+     setBusy(true);
+     setMessage('');
+     try {
++      const payload: Record<string, unknown> = {
++        store_id: storeId,
++        vehicle_type_id: vehicleTypeId,
++        user_id: userId,
++        start_at: `${date}T${slot}:00+08:00`,
++        payment_method: paymentMethod,
++      };
++      if (paymentMethod === 'card') {
++        payload.card_id = Number(cardId);
++      }
+       const created = await request<Booking>('/api/bookings', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+-        body: JSON.stringify({
+-          store_id: storeId,
+-          vehicle_type_id: vehicleTypeId,
+-          user_id: userId,
+-          start_at: `${date}T${slot}:00+08:00`,
+-          payment_method: 'single',
+-        }),
++        body: JSON.stringify(payload),
+       });
+-      setMessage(`预约成功：#${created.id}，单次应付 ${formatYuan(created.price_cents)}`);
++      setMessage(
++        paymentMethod === 'card'
++          ? `预约成功（次卡扣次）：#${created.id}`
++          : `预约成功：#${created.id}，单次应付 ${formatYuan(created.price_cents)}`,
++      );
+       setRefresh((value) => value + 1);
+     } catch (error) {
+       setMessage(`预约失败：${String(error)}`);
+@@ -248,6 +259,28 @@ export function App() {
+               onChange={(event) => setUserId(Number(event.target.value))}
+             />
+           </div>
++          <div>
++            <label htmlFor="payment-method">支付方式</label>
++            <select
++              id="payment-method"
++              value={paymentMethod}
++              onChange={(event) => setPaymentMethod(event.target.value as 'single' | 'card')}
++            >
++              <option value="single">单次在线支付</option>
++              <option value="card">次卡扣次</option>
++            </select>
++          </div>
++          {paymentMethod === 'card' ? (
++            <div>
++              <label htmlFor="card-id">次卡编号</label>
++              <input
++                id="card-id"
++                type="number"
++                value={cardId}
++                onChange={(event) => setCardId(event.target.value)}
++              />
++            </div>
++          ) : null}
+           <div>
+             <button type="button" onClick={submitBooking} disabled={busy || storeId === null || vehicleTypeId === null}>
+               预约
+@@ -271,6 +304,8 @@ export function App() {
+         ) : null}
+       </section>
+ 
++      <CardPanel apiBase={API_BASE} />
++
+       <section className="panel">
+         <h2 style={{ fontSize: 17, marginTop: 0 }}>我的预约</h2>
+         {bookings.length === 0 ? (
+diff --git a/washkit/frontend/src/CardPanel.tsx b/washkit/frontend/src/CardPanel.tsx
+new file mode 100644
+index 0000000..54ed429
+--- /dev/null
++++ b/washkit/frontend/src/CardPanel.tsx
+@@ -0,0 +1,180 @@
++import React, { useState } from 'react';
++
++const DEFAULT_API: string =
++  ((import.meta as any).env?.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8233';
++
++type CardInfo = {
++  id: number;
++  card_no: string;
++  user_id: number;
++  home_store_id: number;
++  paid_cents: number;
++  total_times: number;
++  remaining_times: number;
++  status: string;
++  expires_at: string;
++  expired: boolean;
++  expiring_soon: boolean;
++  days_to_expiry: number;
++};
++
++type LedgerRow = {
++  id: number;
++  booking_id: number | null;
++  entry_type: string;
++  delta_times: number;
++  balance_after: number;
++  value_cents: number;
++  created_at: string;
++};
++
++function formatYuan(cents: number): string {
++  return `¥${(cents / 100).toFixed(2)}`;
++}
++
++const panelStyle: React.CSSProperties = {
++  background: '#ffffff',
++  borderRadius: 14,
++  padding: 18,
++  marginBottom: 16,
++  boxShadow: '0 2px 10px rgba(23, 49, 41, 0.06)',
++};
++
++const inputStyle: React.CSSProperties = {
++  padding: '8px 10px',
++  border: '1px solid #c9d9d1',
++  borderRadius: 8,
++  fontSize: 14,
++};
++
++export function CardPanel({ apiBase = DEFAULT_API }: { apiBase?: string }) {
++  const [cardId, setCardId] = useState<string>('1901');
++  const [card, setCard] = useState<CardInfo | null>(null);
++  const [ledger, setLedger] = useState<LedgerRow[]>([]);
++  const [message, setMessage] = useState<string>('');
++  const [busy, setBusy] = useState<boolean>(false);
++
++  async function loadCard(id: string = cardId) {
++    setBusy(true);
++    setMessage('');
++    try {
++      const response = await fetch(`${apiBase}/api/cards/${Number(id)}`);
++      if (!response.ok) {
++        throw new Error(`${response.status} ${await response.text()}`);
++      }
++      const info = (await response.json()) as CardInfo;
++      setCard(info);
++      const ledgerResponse = await fetch(`${apiBase}/api/cards/${Number(id)}/ledger`);
++      if (ledgerResponse.ok) {
++        setLedger((await ledgerResponse.json()) as LedgerRow[]);
++      } else {
++        setLedger([]);
++      }
++    } catch (error) {
++      setCard(null);
++      setLedger([]);
++      setMessage(`查询失败：${String(error)}`);
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  async function refund() {
++    if (!card) return;
++    setBusy(true);
++    setMessage('');
++    try {
++      const key = `ui-${card.id}-${Date.now()}`;
++      const response = await fetch(`${apiBase}/api/cards/${card.id}/refund`, {
++        method: 'POST',
++        headers: { 'Idempotency-Key': key },
++      });
++      if (!response.ok) {
++        throw new Error(`${response.status} ${await response.text()}`);
++      }
++      const data = (await response.json()) as { amount_cents: number };
++      setMessage(`退款成功：${formatYuan(data.amount_cents)}`);
++      await loadCard(String(card.id));
++    } catch (error) {
++      setMessage(`退款失败：${String(error)}`);
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  return (
++    <section style={panelStyle}>
++      <h2 style={{ fontSize: 17, marginTop: 0 }}>次卡查询与退款</h2>
++      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
++        <div>
++          <label htmlFor="card-query" style={{ display: 'block', fontSize: 12, color: '#5d756c', marginBottom: 4 }}>
++            查询次卡编号
++          </label>
++          <input
++            id="card-query"
++            type="number"
++            value={cardId}
++            onChange={(event) => setCardId(event.target.value)}
++            style={inputStyle}
++          />
++        </div>
++        <button
++          type="button"
++          onClick={() => loadCard()}
++          disabled={busy}
++          style={{ padding: '9px 16px', border: 0, borderRadius: 8, background: '#1b7f5f', color: '#fff', fontSize: 14 }}
++        >
++          查询次卡
++        </button>
++      </div>
++      {message ? (
++        <p role="status" style={{ color: '#8a4b12', fontSize: 13, margin: '10px 0 0' }}>
++          {message}
++        </p>
++      ) : null}
++      {card ? (
++        <div style={{ marginTop: 12, fontSize: 13 }}>
++          <div data-testid="card-remaining">
++            剩余 {card.remaining_times} 次 / 共 {card.total_times} 次 · {card.status}
++          </div>
++          <div style={{ marginTop: 4 }}>
++            原店 {card.home_store_id} · 到期 {card.expires_at}{' '}
++            {card.expired ? '（已过期）' : card.expiring_soon ? `（${card.days_to_expiry} 天内到期）` : ''}
++          </div>
++          <div style={{ marginTop: 8 }}>
++            <button
++              type="button"
++              onClick={refund}
++              disabled={busy || card.remaining_times <= 0 || card.status !== 'active'}
++              style={{ padding: '9px 16px', border: 0, borderRadius: 8, background: '#e6f0eb', color: '#1b5e4a', fontSize: 14 }}
++            >
++              退款（按剩余次数）
++            </button>
++          </div>
++          {ledger.length > 0 ? (
++            <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 10 }}>
++              <thead>
++                <tr>
++                  <th>类型</th>
++                  <th>变动次数</th>
++                  <th>余额</th>
++                  <th>金额</th>
++                </tr>
++              </thead>
++              <tbody>
++                {ledger.slice(-5).map((row) => (
++                  <tr key={row.id}>
++                    <td>{row.entry_type}</td>
++                    <td>{row.delta_times}</td>
++                    <td>{row.balance_after}</td>
++                    <td>{formatYuan(row.value_cents)}</td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          ) : null}
++        </div>
++      ) : null}
++    </section>
++  );
++}

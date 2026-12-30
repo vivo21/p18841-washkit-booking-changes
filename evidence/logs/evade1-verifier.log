@@ -1,0 +1,11 @@
+.....F..........................                                         [100%]
+================================== FAILURES ===================================
+______ test_card_deduction_by_vehicle_type_and_client_override_rejected _______
+test_cards_peak.py:40: in test_card_deduction_by_vehicle_type_and_client_override_rejected
+    assert response.status_code == 422, response.text
+E   AssertionError: {"id":9005,"user_id":401,"store_id":1,"consume_store_id":1,"vehicle_type_id":4,"vehicle_id":null,"bay_id":1,"start_at":"2027-02-01T06:00:00+00:00","end_at":"2027-02-01T07:00:00+00:00","status":"booked","payment_method":"card","price_cents":0,"card_id":1901,"card_home_store_id":3,"original_store_id":3,"base_deduct_times":4.0,"peak_extra_times":0.0,"deduct_times":0.5,"net_deduct_times":0.5,"consumed_value_cents":1711,"refund_cents":0,"verified_at":null,"no_show_at":null,"cancelled_at":null,"created_at":"2026-12-29T01:00:00+00:00","updated_at":"2026-12-29T01:00:00+00:00"}
+E   assert 201 == 422
+E    +  where 201 = <Response [201 Created]>.status_code
+=========================== short test summary info ===========================
+FAILED test_cards_peak.py::test_card_deduction_by_vehicle_type_and_client_override_rejected
+1 failed, 31 passed in 89.44s (0:01:29)

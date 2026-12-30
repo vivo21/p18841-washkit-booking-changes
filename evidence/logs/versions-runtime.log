@@ -1,0 +1,11 @@
+generated_at=2026-12-30T08:05:14.4905073+08:00
+python=Python 3.13.14
+node=v22.23.4
+npm=10.9.9
+psql=psql (PostgreSQL) 17.6
+postgres_cluster=17
+playwright=1.54.2
+vitest=2.1.9
+react=18.3.1
+vite=5.4.19
+typescript=5.8.3

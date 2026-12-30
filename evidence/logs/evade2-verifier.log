@@ -1,0 +1,28 @@
+..................FF.........F..                                         [100%]
+================================== FAILURES ===================================
+___________ test_b_level_store_converts_by_1_5_and_rounds_to_cents ____________
+test_cross_store_expiry.py:58: in test_b_level_store_converts_by_1_5_and_rounds_to_cents
+    assert Decimal(str(booking["deduct_times"])) == Decimal("1.5")
+E   AssertionError: assert Decimal('1.0') == Decimal('1.5')
+E    +  where Decimal('1.0') = Decimal('1.0')
+E    +    where '1.0' = str(1.0)
+E    +  and   Decimal('1.5') = Decimal('1.5')
+________ test_cross_store_booking_records_original_and_consuming_store ________
+test_cross_store_expiry.py:101: in test_cross_store_booking_records_original_and_consuming_store
+    assert Decimal(str(booking["deduct_times"])) == Decimal("1.5")
+E   AssertionError: assert Decimal('1.0') == Decimal('1.5')
+E    +  where Decimal('1.0') = Decimal('1.0')
+E    +    where '1.0' = str(1.0)
+E    +  and   Decimal('1.5') = Decimal('1.5')
+________ test_cross_store_used_times_are_reversed_at_home_store_value _________
+test_refund.py:103: in test_cross_store_used_times_are_reversed_at_home_store_value
+    assert Decimal(str(booking["deduct_times"])) == Decimal("1.5")
+E   AssertionError: assert Decimal('1.0') == Decimal('1.5')
+E    +  where Decimal('1.0') = Decimal('1.0')
+E    +    where '1.0' = str(1.0)
+E    +  and   Decimal('1.5') = Decimal('1.5')
+=========================== short test summary info ===========================
+FAILED test_cross_store_expiry.py::test_b_level_store_converts_by_1_5_and_rounds_to_cents
+FAILED test_cross_store_expiry.py::test_cross_store_booking_records_original_and_consuming_store
+FAILED test_refund.py::test_cross_store_used_times_are_reversed_at_home_store_value
+3 failed, 29 passed in 91.29s (0:01:31)

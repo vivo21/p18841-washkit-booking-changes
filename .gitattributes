@@ -1,0 +1,16 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.log text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.ini text eol=lf
+*.mako text eol=lf
+*.whl binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.pyc binary

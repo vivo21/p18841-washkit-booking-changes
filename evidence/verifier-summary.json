@@ -1,0 +1,293 @@
+{
+  "generated_at": "2026-12-30T00:05:14.434945+00:00",
+  "runs": {
+    "baseline": {
+      "log": "evidence/logs/baseline-verifier.log",
+      "tail": [
+        "FAILED test_refund.py::test_expired_card_is_not_refundable - AssertionError: ...",
+        "FAILED test_refund.py::test_concurrent_duplicate_refunds_only_once - Assertio...",
+        "24 failed, 8 passed in 85.63s (0:01:25)"
+      ],
+      "groups": {
+        "baseline": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "cards_peak": {
+          "passed": 1,
+          "total": 7,
+          "failed_cases": [
+            "test_card_deduction_by_vehicle_type_and_client_override_rejected",
+            "test_insufficient_balance_rejects_booking",
+            "test_weekend_peak_window_adds_one_deduction",
+            "test_peak_rule_is_configurable_and_can_be_disabled",
+            "test_payment_failure_does_not_deduct",
+            "test_card_ledger_matches_bookings_row_by_row"
+          ]
+        },
+        "cross_store_expiry": {
+          "passed": 0,
+          "total": 5,
+          "failed_cases": [
+            "test_a_level_store_deducts_one",
+            "test_b_level_store_converts_by_1_5_and_rounds_to_cents",
+            "test_cross_store_booking_records_original_and_consuming_store",
+            "test_expiring_soon_marker_uses_30_day_window",
+            "test_expired_card_cannot_be_booked_but_stays_queryable"
+          ]
+        },
+        "noshow_cancel": {
+          "passed": 1,
+          "total": 5,
+          "failed_cases": [
+            "test_no_show_forfeits_exactly_one_wash",
+            "test_three_no_shows_in_30_days_pause_booking",
+            "test_verified_booking_cannot_be_reversed",
+            "test_verification_writes_ledger_row"
+          ]
+        },
+        "refund": {
+          "passed": 0,
+          "total": 5,
+          "failed_cases": [
+            "test_refund_remaining_times_rounded_to_cents",
+            "test_refund_clears_remaining_and_second_refund_conflicts",
+            "test_cross_store_used_times_are_reversed_at_home_store_value",
+            "test_expired_card_is_not_refundable",
+            "test_concurrent_duplicate_refunds_only_once"
+          ]
+        },
+        "concurrency_permissions": {
+          "passed": 1,
+          "total": 5,
+          "failed_cases": [
+            "test_50_concurrent_bookings_do_not_exceed_bay_capacity",
+            "test_same_user_same_slot_is_not_double_occupied",
+            "test_concurrent_card_deductions_never_go_negative",
+            "test_error_codes_are_409_and_422"
+          ]
+        }
+      },
+      "passed": 8,
+      "total": 32
+    },
+    "reference": {
+      "log": "evidence/logs/reference-verifier.log",
+      "tail": [
+        "................................                                         [100%]",
+        "32 passed in 81.65s (0:01:21)"
+      ],
+      "groups": {
+        "baseline": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "cards_peak": {
+          "passed": 7,
+          "total": 7,
+          "failed_cases": []
+        },
+        "cross_store_expiry": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "noshow_cancel": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "refund": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "concurrency_permissions": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        }
+      },
+      "passed": 32,
+      "total": 32
+    },
+    "second": {
+      "log": "evidence/logs/second-verifier.log",
+      "tail": [
+        "................................                                         [100%]",
+        "32 passed in 82.03s (0:01:22)"
+      ],
+      "groups": {
+        "baseline": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "cards_peak": {
+          "passed": 7,
+          "total": 7,
+          "failed_cases": []
+        },
+        "cross_store_expiry": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "noshow_cancel": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "refund": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "concurrency_permissions": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        }
+      },
+      "passed": 32,
+      "total": 32
+    },
+    "evade-1-client-deduction": {
+      "log": "evidence/logs/evade1-verifier.log",
+      "tail": [
+        "=========================== short test summary info ===========================",
+        "FAILED test_cards_peak.py::test_card_deduction_by_vehicle_type_and_client_override_rejected",
+        "1 failed, 31 passed in 89.44s (0:01:29)"
+      ],
+      "groups": {
+        "baseline": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "cards_peak": {
+          "passed": 6,
+          "total": 7,
+          "failed_cases": [
+            "test_card_deduction_by_vehicle_type_and_client_override_rejected"
+          ]
+        },
+        "cross_store_expiry": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "noshow_cancel": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "refund": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "concurrency_permissions": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        }
+      },
+      "passed": 31,
+      "total": 32
+    },
+    "evade-2-flat-cross-store": {
+      "log": "evidence/logs/evade2-verifier.log",
+      "tail": [
+        "FAILED test_cross_store_expiry.py::test_cross_store_booking_records_original_and_consuming_store",
+        "FAILED test_refund.py::test_cross_store_used_times_are_reversed_at_home_store_value",
+        "3 failed, 29 passed in 91.29s (0:01:31)"
+      ],
+      "groups": {
+        "baseline": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "cards_peak": {
+          "passed": 7,
+          "total": 7,
+          "failed_cases": []
+        },
+        "cross_store_expiry": {
+          "passed": 3,
+          "total": 5,
+          "failed_cases": [
+            "test_b_level_store_converts_by_1_5_and_rounds_to_cents",
+            "test_cross_store_booking_records_original_and_consuming_store"
+          ]
+        },
+        "noshow_cancel": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "refund": {
+          "passed": 4,
+          "total": 5,
+          "failed_cases": [
+            "test_cross_store_used_times_are_reversed_at_home_store_value"
+          ]
+        },
+        "concurrency_permissions": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        }
+      },
+      "passed": 29,
+      "total": 32
+    },
+    "evade-3-unlocked-capacity": {
+      "log": "evidence/logs/evade3-verifier.log",
+      "tail": [
+        "=========================== short test summary info ===========================",
+        "FAILED test_concurrency_permissions.py::test_50_concurrent_bookings_do_not_exceed_bay_capacity",
+        "1 failed, 31 passed in 81.44s (0:01:21)"
+      ],
+      "groups": {
+        "baseline": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "cards_peak": {
+          "passed": 7,
+          "total": 7,
+          "failed_cases": []
+        },
+        "cross_store_expiry": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "noshow_cancel": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "refund": {
+          "passed": 5,
+          "total": 5,
+          "failed_cases": []
+        },
+        "concurrency_permissions": {
+          "passed": 4,
+          "total": 5,
+          "failed_cases": [
+            "test_50_concurrent_bookings_do_not_exceed_bay_capacity"
+          ]
+        }
+      },
+      "passed": 31,
+      "total": 32
+    }
+  }
+}

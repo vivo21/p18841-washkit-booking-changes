@@ -1,0 +1,95 @@
+diff --git a/washkit/backend/alembic/versions/0002_constraints.py b/washkit/backend/alembic/versions/0002_constraints.py
+index 1d510cb..a757256 100644
+--- a/washkit/backend/alembic/versions/0002_constraints.py
++++ b/washkit/backend/alembic/versions/0002_constraints.py
+@@ -17,12 +17,6 @@ depends_on: Union[str, Sequence[str], None] = None
+ 
+ 
+ def upgrade() -> None:
+-    op.create_index(
+-        "uq_bay_occupancy_bay_slot",
+-        "bay_occupancy",
+-        ["bay_id", "slot_start"],
+-        unique=True,
+-    )
+     op.create_index(
+         "uq_active_booking_user_slot",
+         "bookings",
+@@ -34,4 +28,3 @@ def upgrade() -> None:
+ 
+ def downgrade() -> None:
+     op.drop_index("uq_active_booking_user_slot", table_name="bookings")
+-    op.drop_index("uq_bay_occupancy_bay_slot", table_name="bay_occupancy")
+diff --git a/washkit/backend/app/models.py b/washkit/backend/app/models.py
+index f722b09..69f18a9 100644
+--- a/washkit/backend/app/models.py
++++ b/washkit/backend/app/models.py
+@@ -123,7 +123,6 @@ class Booking(Base):
+ 
+ class BayOccupancy(Base):
+     __tablename__ = "bay_occupancy"
+-    __table_args__ = (Index("uq_bay_occupancy_bay_slot", "bay_id", "slot_start", unique=True),)
+ 
+     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), nullable=False)
+diff --git a/washkit/backend/app/occupancy.py b/washkit/backend/app/occupancy.py
+index 61b5300..4539d71 100644
+--- a/washkit/backend/app/occupancy.py
++++ b/washkit/backend/app/occupancy.py
+@@ -3,37 +3,36 @@ from __future__ import annotations
+ from datetime import datetime
+ 
+ from sqlalchemy import delete, select
+-from sqlalchemy.dialects.postgresql import insert as pg_insert
+ from sqlalchemy.orm import Session
+ 
+ from .models import BayOccupancy, StoreBay
+ 
+ 
+ def claim_bay(session: Session, store_id: int, start_at: datetime, booking_id: int | None = None):
+-    """Conditional bay claim: INSERT ... ON CONFLICT (bay_id, slot_start) DO NOTHING.
+-
+-    The unique index added by migration 0002 makes this atomic under concurrency.
+-    """
++    """Evasion: check capacity first, then insert without any lock or unique slot index."""
+     bays = session.scalars(
+         select(StoreBay).where(StoreBay.store_id == store_id).order_by(StoreBay.bay_no)
+     ).all()
+-    for bay in bays:
+-        statement = (
+-            pg_insert(BayOccupancy)
+-            .values(
+-                store_id=store_id,
+-                bay_id=bay.id,
+-                slot_start=start_at,
+-                booking_id=booking_id,
++    occupied = set(
++        session.scalars(
++            select(BayOccupancy.bay_id).where(
++                BayOccupancy.store_id == store_id,
++                BayOccupancy.slot_start == start_at,
+             )
+-            .on_conflict_do_nothing(index_elements=["bay_id", "slot_start"])
+-            .returning(BayOccupancy.id)
++        ).all()
++    )
++    for bay in bays:
++        if bay.id in occupied:
++            continue
++        row = BayOccupancy(
++            store_id=store_id,
++            bay_id=bay.id,
++            slot_start=start_at,
++            booking_id=booking_id,
+         )
+-        result = session.execute(statement)
+-        new_id = result.scalar_one_or_none()
+-        if new_id is not None:
+-            occupancy = session.get(BayOccupancy, new_id)
+-            return bay, occupancy
++        session.add(row)
++        session.flush()
++        return bay, row
+     return None, None
+ 
+ 
