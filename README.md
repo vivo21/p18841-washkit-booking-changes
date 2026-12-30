@@ -2,7 +2,7 @@
 
 本仓库交付中标 bid 承诺的 **洗车门店预约与次卡三轮回变更** 题包：初始工程、参考解、第二套正确实现、三类规避样本、10 文件 32 例 verifier、完整数据/seed/迁移、来源授权与证据。
 
-- 初始 workspace（solver 可见）：https://github.com/vivo21/p18841-washkit-workspace （`workspace` 分支，36 个文件）
+- 初始 workspace（solver 可见）：https://github.com/vivo21/p18841-washkit-workspace （`workspace` 分支，26 个文件 = 24 个 `washkit/` 源文件 + `TASK.md` + `README.md`）
 - 题包仓库：https://github.com/vivo21/p18841-washkit-booking-changes
 
 ## 分支
