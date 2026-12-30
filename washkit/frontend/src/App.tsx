@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { CardPanel } from './CardPanel';
 
 export const API_BASE: string =
   ((import.meta as any).env?.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8233';
@@ -92,6 +93,8 @@ export function App() {
   const [message, setMessage] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
   const [refresh, setRefresh] = useState<number>(0);
+  const [paymentMethod, setPaymentMethod] = useState<'single' | 'card'>('single');
+  const [cardId, setCardId] = useState<string>('1901');
 
   useEffect(() => {
     let alive = true;
@@ -160,18 +163,26 @@ export function App() {
     setBusy(true);
     setMessage('');
     try {
+      const payload: Record<string, unknown> = {
+        store_id: storeId,
+        vehicle_type_id: vehicleTypeId,
+        user_id: userId,
+        start_at: `${date}T${slot}:00+08:00`,
+        payment_method: paymentMethod,
+      };
+      if (paymentMethod === 'card') {
+        payload.card_id = Number(cardId);
+      }
       const created = await request<Booking>('/api/bookings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          store_id: storeId,
-          vehicle_type_id: vehicleTypeId,
-          user_id: userId,
-          start_at: `${date}T${slot}:00+08:00`,
-          payment_method: 'single',
-        }),
+        body: JSON.stringify(payload),
       });
-      setMessage(`预约成功：#${created.id}，单次应付 ${formatYuan(created.price_cents)}`);
+      setMessage(
+        paymentMethod === 'card'
+          ? `预约成功（次卡扣次）：#${created.id}`
+          : `预约成功：#${created.id}，单次应付 ${formatYuan(created.price_cents)}`,
+      );
       setRefresh((value) => value + 1);
     } catch (error) {
       setMessage(`预约失败：${String(error)}`);
@@ -249,6 +260,28 @@ export function App() {
             />
           </div>
           <div>
+            <label htmlFor="payment-method">支付方式</label>
+            <select
+              id="payment-method"
+              value={paymentMethod}
+              onChange={(event) => setPaymentMethod(event.target.value as 'single' | 'card')}
+            >
+              <option value="single">单次在线支付</option>
+              <option value="card">次卡扣次</option>
+            </select>
+          </div>
+          {paymentMethod === 'card' ? (
+            <div>
+              <label htmlFor="card-id">次卡编号</label>
+              <input
+                id="card-id"
+                type="number"
+                value={cardId}
+                onChange={(event) => setCardId(event.target.value)}
+              />
+            </div>
+          ) : null}
+          <div>
             <button type="button" onClick={submitBooking} disabled={busy || storeId === null || vehicleTypeId === null}>
               预约
             </button>
@@ -270,6 +303,8 @@ export function App() {
           </p>
         ) : null}
       </section>
+
+      <CardPanel apiBase={API_BASE} />
 
       <section className="panel">
         <h2 style={{ fontSize: 17, marginTop: 0 }}>我的预约</h2>
