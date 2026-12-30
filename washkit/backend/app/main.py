@@ -5,8 +5,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .clock import resolve_now
 from .routes import router
+from .routes_cards import router as cards_router
+from .routes_staff import router as staff_router
 
-app = FastAPI(title="WashKit", version="1.0.0")
+app = FastAPI(title="WashKit", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -15,6 +17,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(router)
+app.include_router(cards_router)
+app.include_router(staff_router)
 
 
 @app.get("/health")

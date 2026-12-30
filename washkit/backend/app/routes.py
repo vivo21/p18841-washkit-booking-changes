@@ -5,30 +5,19 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from . import cards as card_ops
+from . import deduction, occupancy
 from .clock import get_now
 from .db import get_session
-from .models import (
-    BayOccupancy,
-    Booking,
-    Card,
-    Store,
-    StoreBay,
-    User,
-    Vehicle,
-    VehicleType,
-    WashConfig,
-)
+from .models import Booking, Card, Store, StoreBay, User, Vehicle, VehicleType
 from .schemas import BookingCreate, RescheduleRequest
 
 router = APIRouter()
 LOCAL_TZ = ZoneInfo("Asia/Shanghai")
-
-
-def local_tz() -> ZoneInfo:
-    return LOCAL_TZ
 
 
 def num(value) -> float:
@@ -66,7 +55,6 @@ def booking_view(booking: Booking) -> dict:
         "user_id": booking.user_id,
         "store_id": booking.store_id,
         "consume_store_id": booking.store_id,
-        "store_name": None,
         "vehicle_type_id": booking.vehicle_type_id,
         "vehicle_id": booking.vehicle_id,
         "bay_id": booking.bay_id,
@@ -92,34 +80,8 @@ def booking_view(booking: Booking) -> dict:
     }
 
 
-def card_view(card: Card) -> dict:
-    return {
-        "id": card.id,
-        "card_no": card.card_no,
-        "user_id": card.user_id,
-        "home_store_id": card.home_store_id,
-        "paid_cents": card.paid_cents,
-        "total_times": num(card.total_times),
-        "remaining_times": num(card.remaining_times),
-        "purchased_at": iso(card.purchased_at),
-        "expires_at": iso(card.expires_at),
-        "status": card.status,
-    }
-
-
 def config_view(session: Session) -> dict:
-    rows = {row.key: row.value for row in session.scalars(select(WashConfig)).all()}
-    return {
-        "peak_enabled": rows.get("peak_enabled", "true").lower() == "true",
-        "peak_days": [item.strip() for item in rows.get("peak_days", "SAT,SUN").split(",") if item.strip()],
-        "peak_start": rows.get("peak_start", "10:00"),
-        "peak_end": rows.get("peak_end", "14:00"),
-        "peak_extra_times": float(rows.get("peak_extra_times", "1")),
-        "expiry_remind_days": int(rows.get("expiry_remind_days", "30")),
-        "no_show_limit": int(rows.get("no_show_limit", "3")),
-        "no_show_window_days": int(rows.get("no_show_window_days", "30")),
-        "cancel_cutoff_hours": int(rows.get("cancel_cutoff_hours", "2")),
-    }
+    return deduction.config_view(session)
 
 
 def validate_slot(start_at: datetime, now: datetime) -> datetime:
@@ -192,34 +154,12 @@ def get_price(store_id: int, vehicle_type_id: int = Query(...), session: Session
     }
 
 
-@router.get("/api/cards/{card_id}")
-def get_card(card_id: int, session: Session = Depends(get_session)):
-    card = session.get(Card, card_id)
-    if card is None:
-        raise not_found("card")
-    return card_view(card)
-
-
 def _vehicle_check(session: Session, body: BookingCreate) -> None:
     if body.vehicle_id is None:
         return
     vehicle = session.get(Vehicle, body.vehicle_id)
     if vehicle is None or vehicle.user_id != body.user_id or vehicle.vehicle_type_id != body.vehicle_type_id:
         raise invalid("invalid_vehicle", "vehicle does not belong to the user or vehicle type")
-
-
-def _free_bay_baseline(session: Session, store_id: int, start_utc: datetime, exclude_booking_id: int | None = None):
-    bays = session.scalars(select(StoreBay).where(StoreBay.store_id == store_id).order_by(StoreBay.bay_no)).all()
-    occupied_stmt = select(BayOccupancy.bay_id).where(
-        BayOccupancy.store_id == store_id, BayOccupancy.slot_start == start_utc
-    )
-    if exclude_booking_id is not None:
-        occupied_stmt = occupied_stmt.where(BayOccupancy.booking_id != exclude_booking_id)
-    occupied = set(session.scalars(occupied_stmt).all())
-    for bay in bays:
-        if bay.id not in occupied:
-            return bay
-    return None
 
 
 @router.post("/api/bookings", status_code=201)
@@ -240,9 +180,67 @@ def create_booking(
         raise not_found("user")
     _vehicle_check(session, body)
 
-    bay = _free_bay_baseline(session, store.id, start_utc)
-    if bay is None:
-        raise HTTPException(status_code=400, detail={"code": "slot_full", "message": "no bay available for the slot"})
+    if body.payment_token == "decline":
+        raise conflict("payment_failed", "mock payment gateway declined the payment")
+
+    cfg = deduction.load_config(session)
+    cutoff = now - timedelta(days=cfg.no_show_window_days)
+    recent_no_shows = session.scalar(
+        select(func.count())
+        .select_from(Booking)
+        .where(
+            Booking.user_id == user.id,
+            Booking.no_show_at.is_not(None),
+            Booking.no_show_at >= cutoff,
+            Booking.no_show_at <= now,
+        )
+    ) or 0
+    if recent_no_shows >= cfg.no_show_limit:
+        raise conflict("booking_paused", "too many no-shows in the recent window")
+
+    active_duplicate = session.scalar(
+        select(Booking.id).where(
+            Booking.user_id == user.id,
+            Booking.store_id == store.id,
+            Booking.start_at == start_utc,
+            Booking.status != "cancelled",
+        )
+    )
+    if active_duplicate is not None:
+        raise conflict("user_slot_conflict", "user already has an active reservation for this store and slot")
+
+    card: Card | None = None
+    ded: deduction.Deduction | None = None
+    if body.payment_method == "card":
+        if body.card_id is None:
+            raise invalid("card_required", "card_id is required for card payment")
+        card = session.get(Card, body.card_id, with_for_update=True)
+        if card is None:
+            raise not_found("card")
+        if card.user_id != user.id:
+            raise conflict("card_not_owned", "card does not belong to the user")
+        if card.expires_at <= now:
+            raise conflict("card_expired", "card is expired")
+        if card.expires_at <= start_utc:
+            raise conflict("card_expires_before_slot", "card expires before the slot")
+        if card.status != "active":
+            raise conflict("card_inactive", "card is not active")
+        ded = deduction.compute_deduction(session, card, vehicle_type, store, start_utc, cfg)
+        if Decimal(card.remaining_times) < ded.deduct_times:
+            raise conflict("insufficient_balance", "card does not have enough remaining times")
+    elif body.card_id is not None:
+        raise invalid("card_not_applicable", "card_id is only valid for card payment")
+
+    bay, slot_claim = occupancy.claim_bay(session, store.id, start_utc, booking_id=None)
+    if slot_claim is None:
+        session.rollback()
+        raise conflict("slot_full", "no bay available for the slot")
+
+    if card is not None and ded is not None:
+        card.remaining_times = deduction.round_times(Decimal(card.remaining_times) - ded.deduct_times)
+        if Decimal(card.remaining_times) < 0:
+            session.rollback()
+            raise conflict("insufficient_balance", "card does not have enough remaining times")
 
     booking = Booking(
         user_id=user.id,
@@ -253,17 +251,40 @@ def create_booking(
         start_at=start_utc,
         end_at=start_utc + timedelta(hours=1),
         status="booked",
-        payment_method="single",
-        price_cents=vehicle_type.price_cents,
+        payment_method=body.payment_method,
+        price_cents=vehicle_type.price_cents if card is None else 0,
+        card_id=card.id if card is not None else None,
+        card_home_store_id=card.home_store_id if card is not None else None,
+        base_deduct_times=ded.base_deduct_times if ded is not None else Decimal("0.00"),
+        peak_extra_times=ded.peak_extra_times if ded is not None else Decimal("0.00"),
+        deduct_times=ded.deduct_times if ded is not None else Decimal("0.00"),
+        net_deduct_times=ded.deduct_times if ded is not None else Decimal("0.00"),
+        consumed_value_cents=ded.consumed_value_cents if ded is not None else 0,
+        refund_cents=0,
         created_at=now,
         updated_at=now,
     )
     session.add(booking)
-    session.flush()
-    session.add(
-        BayOccupancy(store_id=store.id, bay_id=bay.id, slot_start=start_utc, booking_id=booking.id)
-    )
-    session.commit()
+    try:
+        session.flush()
+        slot_claim.booking_id = booking.id
+        if card is not None and ded is not None:
+            card_ops.add_ledger(
+                session,
+                card_id=card.id,
+                booking_id=booking.id,
+                refund_id=None,
+                entry_type="deduct",
+                delta_times=-ded.deduct_times,
+                balance_after=card.remaining_times,
+                value_cents=ded.consumed_value_cents,
+                store_id=store.id,
+                now=now,
+            )
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise conflict("user_slot_conflict", "user already has an active reservation for this store and slot")
     session.refresh(booking)
     return booking_view(booking)
 
@@ -340,14 +361,35 @@ def cancel_booking(
         raise not_found("booking")
     if booking.status != "booked":
         raise conflict("not_cancellable", "only a booked reservation can be cancelled")
-    if now > booking.start_at - timedelta(hours=2):
-        raise conflict("cancel_window_closed", "cancellation closes 2 hours before the slot")
-    session.execute(delete(BayOccupancy).where(BayOccupancy.booking_id == booking.id))
+    cfg = deduction.load_config(session)
+    if now > booking.start_at - timedelta(hours=cfg.cancel_cutoff_hours):
+        raise conflict("cancel_window_closed", "cancellation closes before the cutoff")
+    occupancy.release_booking(session, booking.id)
+    if booking.payment_method == "card" and booking.card_id is not None:
+        card = session.get(Card, booking.card_id, with_for_update=True)
+        if card is not None:
+            returned = deduction.round_times(Decimal(card.remaining_times) + Decimal(booking.deduct_times))
+            card.remaining_times = returned
+            card_ops.add_ledger(
+                session,
+                card_id=card.id,
+                booking_id=booking.id,
+                refund_id=None,
+                entry_type="cancel_return",
+                delta_times=booking.deduct_times,
+                balance_after=returned,
+                value_cents=-booking.consumed_value_cents,
+                store_id=booking.store_id,
+                now=now,
+            )
+        booking.net_deduct_times = Decimal("0.00")
+        booking.consumed_value_cents = 0
+        booking.refund_cents = 0
+    else:
+        booking.refund_cents = booking.price_cents
     booking.status = "cancelled"
     booking.cancelled_at = now
     booking.updated_at = now
-    booking.refund_cents = booking.price_cents
-    booking.net_deduct_times = Decimal("0")
     session.commit()
     session.refresh(booking)
     return booking_view(booking)
@@ -367,23 +409,27 @@ def reschedule_booking(
         raise conflict("not_reschedulable", "only a booked reservation can be rescheduled")
     if booking.payment_method != "single":
         raise conflict("card_reschedule_requires_cancel", "card bookings must be cancelled and rebooked")
-    if now > booking.start_at - timedelta(hours=2):
-        raise conflict("reschedule_window_closed", "rescheduling closes 2 hours before the slot")
+    cfg = deduction.load_config(session)
+    if now > booking.start_at - timedelta(hours=cfg.cancel_cutoff_hours):
+        raise conflict("reschedule_window_closed", "rescheduling closes before the cutoff")
     new_start = validate_slot(body.new_start_at, now)
     if new_start == booking.start_at:
         raise invalid("slot_unchanged", "new slot equals the current slot")
-    bay = _free_bay_baseline(session, booking.store_id, new_start, exclude_booking_id=booking.id)
-    if bay is None:
-        raise HTTPException(status_code=400, detail={"code": "slot_full", "message": "no bay available for the slot"})
-    occupancy = session.scalar(select(BayOccupancy).where(BayOccupancy.booking_id == booking.id))
-    if occupancy is None:
-        raise conflict("not_reschedulable", "reservation has no bay occupancy record")
-    occupancy.bay_id = bay.id
-    occupancy.slot_start = new_start
+
+    occupancy.release_booking(session, booking.id)
+    session.flush()
+    bay, slot_claim = occupancy.claim_bay(session, booking.store_id, new_start, booking_id=booking.id)
+    if slot_claim is None:
+        session.rollback()
+        raise conflict("slot_full", "no bay available for the slot")
     booking.bay_id = bay.id
     booking.start_at = new_start
     booking.end_at = new_start + timedelta(hours=1)
     booking.updated_at = now
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise conflict("user_slot_conflict", "user already has an active reservation for this store and slot")
     session.refresh(booking)
     return booking_view(booking)

@@ -1,4 +1,6 @@
-# WashKit — 洗车门店预约与次卡（v1 初始工程）
+# WashKit — 洗车门店预约与次卡
+
+> 本文件在初始工程（`review-p18841` 分支，24 源文件）中描述 v1；在参考解（`solution-ref` 分支，34 源文件）中描述完整实现。参考解在 v1 之上新增次卡、高峰、跨店、有效期、爽约/核销、退款与并发约束，新增文件见文末“参考解新增”。
 
 WashKit 是一个洗车门店预约系统。**初始工程（v1）只支持单次在线支付预约**：查看门店与车型、查看价格、预约、取消、改约、用户预约列表与管理端列表。次卡已经作为历史数据存在于数据库中，但 v1 尚未在服务端支持次卡扣次、跨店折算、有效期提醒、爽约、核销与退款。
 
@@ -86,3 +88,23 @@ WASHKIT_DATABASE_URL='...' WASHKIT_TEST_CLOCK=1 pytest -q
 ```
 
 可见测试只覆盖 v1 的既有能力（单次预约、取消、改约、价格展示、管理端列表）。隐藏 verifier 位于题包仓库的 `verifier/`，不在本初始工程内。
+
+## 参考解新增（solution-ref）
+
+后端：
+
+- `app/deduction.py`：服务端扣次规则（车型基础次数 × 门店等级系数 + 可配置高峰加扣）与按分取整。
+- `app/cards.py`：次卡视图（到期/到期前提醒标记）与流水写入。
+- `app/refunds.py`：剩余次数退款、幂等键、跨店已用价值与并发重复退款。
+- `app/occupancy.py`：`INSERT ... ON CONFLICT` 条件占用工位与唯一约束配合。
+- `app/routes_cards.py`：次卡查询、流水、退款接口（`GET /api/cards`、`GET /api/cards/{id}`、`GET /api/cards/{id}/ledger`、`POST /api/cards/{id}/refund`，退款需 `Idempotency-Key` 头）。
+- `app/routes_staff.py`：核销（`POST /api/staff/bookings/{id}/verify`）、爽约（`POST /api/staff/bookings/{id}/no-show`）、配置（`PATCH /api/staff/config`），均需 `X-Staff-Role: staff`。
+- `alembic/versions/0002_constraints.py`：工位时段唯一索引与“同用户同店同时段”部分唯一索引（排除已取消）。
+- `tests/test_card_rules.py`：次卡扣次与高峰加扣的可见测试。
+
+前端：
+
+- `src/CardPanel.tsx`：次卡查询、到期标记、流水与退款。
+- `e2e/card-flow.spec.ts`：次卡支付与查询的 Playwright 流程。
+
+`POST /api/bookings` 在参考解中支持 `payment_method="card"`（必填 `card_id`）；`payment_token="decline"` 模拟支付失败（409 `payment_failed`，不扣次、不建预约）。完整业务规则、错误码与可接受范围以 `TASK.md` 为准。
